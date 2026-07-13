@@ -13,10 +13,10 @@ import (
 // key, without knowing HOW the PTY was obtained — the remote hook runtime opens
 // it by running attach_cmd/terminal_cmd under a PTY; the local runtime's tmux
 // client attach is its own PTYStream-shaped equivalent (kept behind tmux's
-// server-mediated detach semantics for now, see TmuxSession.Attach). This is the
-// seam the agent-server / web client reads and writes over a
-// WebSocket instead of local stdio — the transport changes, the primitive does
-// not.
+// server-mediated detach semantics for now, see TmuxSession.Attach). The browser
+// WebSocket path does NOT go through PTYStream directly; it uses PTYSubscription
+// via AgentServer.Subscribe, AgentServer.Input, and AgentServer.Resize (see
+// daemon/ws_pty.go servePTYStream).
 type PTYStream interface {
 	io.ReadWriteCloser
 
