@@ -185,7 +185,13 @@ func TestOrphanedProcessDetectedAndFixed(t *testing.T) {
 
 	// The orphan's AF_HOME must match the run's ConfigDir — a kill requires
 	// a proven home match, not just a dead-looking session.
-	home := t.TempDir()
+	//
+	// SocketTempDir, not t.TempDir: doctor resolves the daemon socket under this
+	// home, and t.TempDir() is ~50 bytes on Linux but ~107 on macOS (it embeds
+	// the test name under /var/folders/<hash>/T/). The #1940 guard rightly
+	// rejects the latter, and doctor then reports a daemon-socket FAIL that has
+	// nothing to do with the orphan this test is about. A real home is short.
+	home := testguard.SocketTempDir(t)
 	orphan := spawnWithEnv(t, "sh", nil, map[string]string{
 		"AF_SESSION": "af_doctor-dead-session",
 		"AF_HOME":    home,
@@ -475,7 +481,8 @@ func TestTmuxServerDeadParsing(t *testing.T) {
 // when the pid has been recycled (the fix closure re-verifies identity).
 func TestOrphanSignalIdentityGuard(t *testing.T) {
 	testguard.IsolateTmux(t)
-	home := t.TempDir()
+	// Socket-safe home: see TestOrphanedProcessDetectedAndFixed.
+	home := testguard.SocketTempDir(t)
 	orphan := spawnWithEnv(t, "sh", nil, map[string]string{
 		"AF_SESSION": "af_doctor-recycle",
 		"AF_HOME":    home,
