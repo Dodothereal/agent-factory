@@ -46,6 +46,12 @@ type Manager struct {
 	// is covered by the live/disk slug scans in validateTitleAvailableLocked.
 	reservedRemoteNames map[string]struct{}
 	repoStartLocks      map[string]*sync.Mutex
+	// aliveObservations counts POSITIVE liveness observations per session (keyed by
+	// remoteLossKey, so a same-title successor never inherits its predecessor's).
+	// Incremented only where the poll actually gets an answer OUT of a runtime; read
+	// by the Lost-restore loop, which may only clear a session's failure history when
+	// this has advanced past the spawn. Guarded by mu.
+	aliveObservations map[string]uint64
 	// targetLocks serializes DeliverPrompt per (repo, title) so concurrent
 	// deliveries to the same shared target session create it once and deliver
 	// the rest in arrival order instead of racing creation and dropping the
@@ -171,6 +177,7 @@ func newManagerShell(cfg *config.Config) (*Manager, error) {
 		reservedTitles:      make(map[string]struct{}),
 		reservedRemoteNames: make(map[string]struct{}),
 		repoStartLocks:      make(map[string]*sync.Mutex),
+		aliveObservations:   make(map[string]uint64),
 		targetLocks:         make(map[string]*sync.Mutex),
 		rootEnsureStates:    make(map[string]*rootEnsureState),
 		rootKilledAt:        make(map[string]time.Time),
