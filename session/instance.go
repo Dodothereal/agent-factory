@@ -232,9 +232,29 @@ func (i *Instance) shellTabLocked() *Tab {
 }
 
 // GetTabs returns a snapshot of the instance's tab list under the instance
-// mutex. The returned slice is a copy so callers (the UI tab bar) can iterate
-// without racing concurrent tab mutation; the *Tab elements' Name/Kind are set
-// once at creation and never mutated, so they are safe to read.
+// mutex. The returned slice is a copy, so callers (the UI tab bar) can iterate
+// it without racing concurrent tab mutation.
+//
+// The *Tab elements are the LIVE pointers, not copies, and callers read their
+// Name/Kind/ID off-lock (tree.TabLabels on the render path, the TUI's
+// tabNameAt/tabIndexByName). That is safe because those fields are never
+// assigned in place once a tab is in i.Tabs: a tab's name can change, but the
+// writers that change it — RenameTab and ReconcileTabsFromData — swap in a
+// COPY carrying the new value (replaceTabFieldLocked) instead of writing the
+// object a reader is already holding. So a snapshot keeps reading the values it
+// was taken with, and the next GetTabs observes the new ones. Anything that
+// wants to change one of those fields must go through replaceTabFieldLocked;
+// assigning to a handed-out tab's Name is a data race, not a stale read (#1930).
+//
+// This does NOT extend to the whole struct: tmux and Conversation are still
+// assigned IN PLACE under i.mu (setTmuxLocked, setupTabs' dead-shell
+// replacement, teardown's ref clearing). The package does read those off a
+// snapshot in places — setupTabs and teardownTabs both capture tabs under the
+// lock and work outside it — and that is safe only because the daemon's
+// per-instance op-lock serializes start/teardown against every other mutation.
+// That discipline lives in the daemon, not in this type: prefer the locking
+// accessors (TabTmuxByID, ToInstanceData), and if you read tmux/Conversation off
+// a snapshot, know that is what you are leaning on.
 func (i *Instance) GetTabs() []*Tab {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
@@ -798,7 +818,71 @@ func (i *Instance) ReconcileTabsFromData(target []TabData) (bool, error) {
 		i.mu.Unlock()
 	}
 
+	// Reorder LAST, once the local set matches the daemon's. A pure reorder leaves
+	// every id and name unchanged, so every pass above is a no-op for it and the
+	// order would never reach a running TUI until restart (#1813). Permuting to the
+	// daemon's authoritative order here is what closes that gap.
+	if i.reorderTabsFromData(target) {
+		changed = true
+	}
+
 	return changed, firstErr
+}
+
+// reorderTabsFromData permutes the live tab list to the daemon's authoritative
+// order, keyed by name — every local non-agent tab shares its name with a target
+// entry once the drop/add loops have run, and names are unique per instance, so
+// name is a sound join key even for a pre-#1738 roster with no ids. The agent tab
+// is pinned at index 0: Tabs[0] is load-bearing (archive keeps it, the agent
+// conversation and tmux session resolve through it), so it is never moved and no
+// tab is ever placed in front of it. A local tab the target order does not
+// mention (a skipped/failed add) is kept at the end rather than lost. Returns
+// whether the order actually changed — an unchanged snapshot must not report a
+// change, or the TUI repaints on every poll.
+func (i *Instance) reorderTabsFromData(target []TabData) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if len(i.Tabs) < 3 {
+		// The agent tab plus at most one other: no order to change.
+		return false
+	}
+	byName := make(map[string]*Tab, len(i.Tabs))
+	for _, t := range i.Tabs {
+		byName[t.Name] = t
+	}
+	newOrder := make([]*Tab, 0, len(i.Tabs))
+	newOrder = append(newOrder, i.Tabs[0]) // agent pinned at 0
+	placed := map[*Tab]bool{i.Tabs[0]: true}
+	for _, td := range target {
+		if td.Kind == TabKindAgent {
+			continue
+		}
+		t := byName[td.Name]
+		if t == nil || placed[t] {
+			continue
+		}
+		newOrder = append(newOrder, t)
+		placed[t] = true
+	}
+	// Keep any local tab the target order didn't place — never drop a tab here;
+	// the drop loop above is the only place a tab leaves the list.
+	for _, t := range i.Tabs[1:] {
+		if !placed[t] {
+			newOrder = append(newOrder, t)
+			placed[t] = true
+		}
+	}
+	moved := false
+	for idx := range i.Tabs {
+		if i.Tabs[idx] != newOrder[idx] {
+			moved = true
+			break
+		}
+	}
+	if moved {
+		i.Tabs = newOrder
+	}
+	return moved
 }
 
 // dropTabByName removes the named non-agent tab from the in-memory list WITHOUT
