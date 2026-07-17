@@ -263,7 +263,11 @@ var ErrCPUUnknown = errors.New("proctree: cpu time is not readable for this proc
 // and "measured, idle" must not arrive at the caller wearing the same face.
 func CPUFraction(p Process) (frac float64, ageSeconds float64, err error) {
 	if p.StartedAt.IsZero() {
-		return 0, 0, errors.New("proctree: process has no start time")
+		// No start time means the backend could not establish boot time (a
+		// procfs mounted subset=pid hides /proc/uptime while still serving
+		// /proc/<pid>/stat). Wrapped in ErrCPUUnknown so it classifies exactly
+		// like a refused counter: unmeasurable, NOT idle.
+		return 0, 0, fmt.Errorf("%w: pid %d has no start time, so its age is unknown", ErrCPUUnknown, p.PID)
 	}
 	age := time.Since(p.StartedAt).Seconds()
 	cpu, err := readCPUTime(p.PID)

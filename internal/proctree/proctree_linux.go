@@ -29,15 +29,25 @@ const clkTck = 100
 // Boot time is resolved ONCE per snapshot rather than per process: it is the
 // same instant for all of them, and re-reading it per entry would let a
 // snapshot's processes disagree about when the machine booted.
+//
+// AN UNREADABLE /proc/uptime IS NOT FATAL, and that is deliberate. It used to
+// fail the whole snapshot, which meant a procfs mounted `subset=pid` — where
+// /proc/<pid>/stat reads fine but /proc/uptime is not there — reported "cannot
+// read the process table" and turned off orphan reaping and doctor's process
+// map entirely. That is this package's own disease pointing the other way:
+// manufacturing NO DATA where data exists, having been built to stop
+// manufacturing health where no data exists.
+//
+// So the table still comes back; only StartedAt is left zero. It feeds nothing
+// but CPUFraction, which already reports a zero StartedAt as unknown — so we
+// lose a nice-to-have (runaway-CPU detection says it could not measure, out
+// loud) and keep the load-bearing part (reaping, orphan and escape detection).
 func snapshot() (map[int]Process, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, fmt.Errorf("reading /proc: %w", err)
 	}
-	booted, err := bootTime()
-	if err != nil {
-		return nil, err
-	}
+	booted, bootErr := bootTime()
 	procs := make(map[int]Process, len(entries))
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
@@ -49,18 +59,24 @@ func snapshot() (map[int]Process, error) {
 			// Process exited between ReadDir and the stat read; skip.
 			continue
 		}
-		p.StartedAt = booted.Add(time.Duration(float64(p.StartID) / clkTck * float64(time.Second)))
+		if bootErr == nil {
+			p.StartedAt = booted.Add(time.Duration(float64(p.StartID) / clkTck * float64(time.Second)))
+		}
 		procs[pid] = p
 	}
 	return procs, nil
 }
 
+// uptimePath is /proc/uptime, indirected so tests can reproduce a procfs that
+// does not serve it (subset=pid) without mounting one.
+var uptimePath = "/proc/uptime"
+
 // bootTime returns the wall-clock instant the machine booted, from
 // /proc/uptime.
 func bootTime() (time.Time, error) {
-	data, err := os.ReadFile("/proc/uptime")
+	data, err := os.ReadFile(uptimePath)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("reading /proc/uptime: %w", err)
+		return time.Time{}, fmt.Errorf("reading %s: %w", uptimePath, err)
 	}
 	fields := strings.Fields(string(data))
 	if len(fields) == 0 {

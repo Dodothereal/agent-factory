@@ -330,6 +330,7 @@ func checkRunawayChildren(ctx *scanContext, report *Report) {
 	if ctx.snap == nil {
 		return
 	}
+	unmeasurable := 0
 	for _, name := range listTmuxSessions(ctx) {
 		if !strings.HasPrefix(name, tmux.TmuxPrefix) {
 			continue
@@ -341,6 +342,16 @@ func checkRunawayChildren(ctx *scanContext, report *Report) {
 				continue
 			}
 			frac, age, err := proctree.CPUFraction(p)
+			if errors.Is(err, proctree.ErrCPUUnknown) {
+				// Counted, not swallowed. A check that cannot answer must say
+				// so: silently skipping every process would render "no runaway
+				// processes" — the exact shape of the report this package
+				// exists to stop printing. Reported once below rather than per
+				// process, since the cause is usually systemic (a subset=pid
+				// procfs hides /proc/uptime, so NO process has an age).
+				unmeasurable++
+				continue
+			}
 			if err != nil || frac < runawayCPUFraction || age < runawayMinAge.Seconds() {
 				continue
 			}
@@ -350,6 +361,12 @@ func checkRunawayChildren(ctx *scanContext, report *Report) {
 					"check the session; doctor never kills children of live sessions", describeProc(p), name),
 			})
 		}
+	}
+	if unmeasurable > 0 {
+		report.Warn(sectionProcesses, "runaway-cpu",
+			fmt.Sprintf("could not measure CPU for %s in live sessions, so this check reports nothing "+
+				"about them", plural(unmeasurable, "process", "processes")),
+			"a process pegging a core would not be spotted here; inspect the sessions yourself", false)
 	}
 }
 
@@ -459,17 +476,52 @@ func checkStaleTempHomes(ctx *scanContext, report *Report) {
 		if age < ctx.opts.MinTempHomeAge {
 			continue
 		}
-		// Containment re-check before offering an rm -rf.
 		if !pathInside(tempDir, dir) {
 			continue
 		}
-		removeDir := dir
+		// REPORT-ONLY. No FixAction, no fix closure: `af doctor --fix` will
+		// not delete this, and that is deliberate.
+		//
+		// This finding used to carry an rm -rf, gated on "no process
+		// references this home". FOUR consecutive P1 reviews found four
+		// different ways to make that negative false, and every one of them
+		// ended at this same delete:
+		//
+		//   1. darwin redacts a foreign process's environment silently, so an
+		//      unread env read as "references no home".
+		//   2. the permission gate written to fix (1) modelled uid but not
+		//      CS_RESTRICT, which SIP makes ordinary — so a same-uid restricted
+		//      process read as "references no home".
+		//   3. (the gate was deleted; classify the answer instead.)
+		//   4. the uid filter that survived assumed temp homes sit under a
+		//      user-owned root. Linux's /tmp is 01777 and shared, so another
+		//      user's home lives there and their processes read as
+		//      "references no home".
+		//
+		// That is not four bugs. It is one unsound question: "can I prove
+		// nobody is using this?" cannot be answered by inspecting processes.
+		// Process inspection is inference over a surface that is adversarial by
+		// construction — kernels redact, policies grow clauses we did not
+		// model, /proc can be mounted subset=pid, /tmp is shared with users we
+		// cannot see, PIDs recycle. Each of those turns "I saw no user" into
+		// "there is no user", and that negative authorised an rm -rf.
+		//
+		// So the teeth come out until the predicate is a FACT rather than an
+		// inference: a lockfile the owning process holds for its lifetime,
+		// where "is this in use?" is answered by trying to take the lock and
+		// the kernel is the authority (see the follow-up issue; af homes
+		// already have exactly such a lock in daemon/singleton_lock.go).
+		//
+		// Reporting is honest; authorising is dangerous; they are not the same
+		// code path. Doctor still names the directory and still says what it
+		// could not verify — the operator decides.
 		report.Findings = append(report.Findings, Finding{
 			Check: "stale-temp-home",
-			Detail: fmt.Sprintf("abandoned agent-factory home %s (untouched for %s)",
+			Detail: fmt.Sprintf("agent-factory home %s looks abandoned (untouched for %s), but nothing "+
+				"here can PROVE it is unused — inspect it and remove it yourself if it is dead",
 				dir, formatAge(age.Seconds())),
-			FixAction: "remove " + dir,
-			fix:       staleTempHomeRemoveFix(ctx, removeDir),
+			Severity:    StatusWarn,
+			Remediation: "verify nothing is using it, then `rm -rf " + dir + "`",
 		})
 	}
 }
@@ -663,58 +715,20 @@ func tempHomeInUseReason(dir string, processHomes, tmuxHomes map[string]bool, un
 	}
 }
 
-func staleTempHomeRemoveFix(ctx *scanContext, dir string) func() error {
-	return func() error {
-		dir := filepath.Clean(dir)
-		if _, err := os.Stat(dir); err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return fmt.Errorf("cannot stat %s before removal: %w", dir, err)
-		}
-		if !pathInside(filepath.Clean(ctx.opts.TempDir), dir) {
-			return fmt.Errorf("refusing to remove %s outside temp dir %s", dir, ctx.opts.TempDir)
-		}
-		if filepath.Clean(ctx.opts.ConfigDir) == dir {
-			return fmt.Errorf("refusing to remove active agent-factory home %s", dir)
-		}
-		if !isAFHome(dir) {
-			return fmt.Errorf("refusing to remove %s: it no longer looks like an agent-factory home", dir)
-		}
-
-		// Re-take the process snapshot at fix time: a home that looked
-		// abandoned during detection may have been claimed since. When the
-		// recheck fails, how we react depends on whether detection had a
-		// working snapshot at all:
-		//   - detection got one (ctx.snap != nil): the process guard was live
-		//     protection we now can't reproduce, and ctx.snap is stale. Fail
-		//     closed rather than delete on stale data — a process that started
-		//     using dir after detection would otherwise lose its home.
-		//   - detection had none (ctx.snap == nil, e.g. no /proc on macOS):
-		//     the process guard is unavailable on this platform and was a
-		//     no-op at detection too. Keep snap nil and fall through to the
-		//     daemon.pid + tmux guards, exactly as before — otherwise --fix
-		//     could never clean a stale temp home on such platforms.
-		snap := ctx.snap
-		if ctx.opts.snapshot == nil {
-			// Unreachable via Run (applyDefaults always installs one). Fail
-			// closed rather than delete on the stale detection snapshot.
-			return fmt.Errorf("refusing to remove %s: no process snapshot available", dir)
-		}
-		fresh, err := ctx.opts.snapshot()
-		switch {
-		case err == nil:
-			snap = fresh
-		case ctx.snap != nil:
-			return fmt.Errorf("refusing to remove %s: process snapshot failed: %w", dir, err)
-		}
-		freshHomes, freshUnreadable := processReferencedHomes(snap)
-		if reason := tempHomeInUseReason(dir, freshHomes, liveTmuxHomes(ctx), freshUnreadable); reason != "" {
-			return fmt.Errorf("refusing to remove %s: %s", dir, reason)
-		}
-		return os.RemoveAll(dir)
-	}
-}
+// staleTempHomeRemoveFix is DELETED. Do not reintroduce it without the lock.
+//
+// It was the --fix closure that rm -rf'd an "abandoned" temp home, and it was
+// careful: containment checks, an active-home check, an isAFHome check, and a
+// fresh snapshot at fix time. None of that was the problem. Its PREDICATE was:
+// it asked "did I see any process referencing this home?" and treated "no" as
+// proof. Four consecutive P1 reviews found four different ways for that "no" to
+// be false (see checkStaleTempHomes), each one ending here, in an rm -rf.
+//
+// The care was real and it did not help, because you cannot make an unsound
+// question safe by validating its inputs harder. The delete returns when the
+// predicate is a fact the kernel guarantees — try to take the home's lock —
+// rather than an inference we assemble from a surface that redacts, restricts
+// and shares. See the follow-up issue.
 
 func pathInside(base, path string) bool {
 	rel, err := filepath.Rel(base, path)

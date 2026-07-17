@@ -301,10 +301,21 @@ func TestLeakedTmuxSessionReportedNotKilled(t *testing.T) {
 		"leaked session must survive --fix")
 }
 
-// TestStaleTempHomeRemovedWithFix: an abandoned AF home under the temp root
-// is detected by its structural markers and removed by --fix; a fresh or
-// referenced home is spared.
-func TestStaleTempHomeRemovedWithFix(t *testing.T) {
+// TestStaleTempHomeReportedButNeverRemoved: an abandoned AF home under the temp
+// root is DETECTED by its structural markers and REPORTED — and `--fix` does
+// not remove it. A fresh home, and a plain directory, stay untouched too.
+//
+// This test used to assert the opposite (`require.NoDirExists(stale)`), and the
+// inversion is the point. The removal was gated on "no process references this
+// home", a negative that four consecutive P1 reviews each found a new way to
+// falsify — darwin's silent env redaction, a permission gate that modelled uid
+// but not CS_RESTRICT, and a uid filter that assumed temp roots are
+// user-owned when Linux's /tmp is 01777 and shared. Every one ended at this
+// rm -rf. Process inspection cannot answer "is anything using this?", so it no
+// longer authorises deleting anything; it reports, and the operator decides.
+// The delete returns when the predicate is a lock the kernel guarantees rather
+// than an inference we assemble.
+func TestStaleTempHomeReportedButNeverRemoved(t *testing.T) {
 	testguard.IsolateTmux(t)
 	opts := testOptions(t, true)
 
@@ -328,14 +339,18 @@ func TestStaleTempHomeRemovedWithFix(t *testing.T) {
 	require.NoError(t, os.MkdirAll(notAHome, 0755))
 	require.NoError(t, os.Chtimes(notAHome, old, old))
 
+	// opts has Fix: true — this IS a --fix run.
 	report, err := Run(opts)
 	require.NoError(t, err)
 	findings := findByCheck(report, "stale-temp-home")
 	require.Len(t, findings, 1)
-	require.Contains(t, findings[0].Detail, stale)
-	require.True(t, findings[0].Fixed, "fix outcome: %v", findings[0].FixErr)
+	require.Contains(t, findings[0].Detail, stale, "the operator must still be told which directory")
+	require.Empty(t, findings[0].FixAction,
+		"stale-temp-home must carry NO fix action: process inspection cannot prove a home is unused, "+
+			"so it must not authorise deleting one")
+	require.False(t, findings[0].Fixed, "a --fix run must not have removed anything")
 
-	require.NoDirExists(t, stale, "stale home must be removed by --fix")
+	require.DirExists(t, stale, "a --fix run must NOT delete a home it cannot prove is unused")
 	require.DirExists(t, fresh, "recently-touched home must be spared")
 	require.DirExists(t, notAHome, "a plain directory without AF markers must never be touched")
 }
