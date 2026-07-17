@@ -136,14 +136,14 @@ func spawnWithEnv(t *testing.T, argv0 string, extraArgs []string, env map[string
 	go func() { _, _ = c.Process.Wait() }()
 
 	require.Eventually(t, func() bool {
-		_, ok := proctree.EnvValue(c.Process.Pid, "PATH")
+		_, st := proctree.LookupEnv(c.Process.Pid, "PATH")
 		if len(env) > 0 {
 			for k := range env {
-				_, ok2 := proctree.EnvValue(c.Process.Pid, k)
-				return ok2
+				_, st2 := proctree.LookupEnv(c.Process.Pid, k)
+				return st2 == proctree.EnvFound
 			}
 		}
-		return ok
+		return st == proctree.EnvFound
 	}, 5*time.Second, 10*time.Millisecond, "child environ never became readable")
 
 	snap, err := proctree.Snapshot()

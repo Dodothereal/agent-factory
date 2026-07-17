@@ -1,6 +1,7 @@
 package proctree
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -231,7 +232,7 @@ func TestSignalRefusesSelfAndInit(t *testing.T) {
 	}
 }
 
-func TestEnvValue(t *testing.T) {
+func TestLookupEnv(t *testing.T) {
 	cmd := exec.Command("sleep", "300")
 	cmd.Env = append(os.Environ(), "AF_TEST_MARKER=hello")
 	if err := cmd.Start(); err != nil {
@@ -245,17 +246,19 @@ func TestEnvValue(t *testing.T) {
 	// poll briefly rather than racing it.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if got, ok := EnvValue(cmd.Process.Pid, "AF_TEST_MARKER"); ok && got == "hello" {
+		if got, st := LookupEnv(cmd.Process.Pid, "AF_TEST_MARKER"); st == EnvFound && got == "hello" {
 			break
 		}
 		if time.Now().After(deadline) {
-			got, ok := EnvValue(cmd.Process.Pid, "AF_TEST_MARKER")
-			t.Fatalf("EnvValue = (%q, %v), want (\"hello\", true)", got, ok)
+			got, st := LookupEnv(cmd.Process.Pid, "AF_TEST_MARKER")
+			t.Fatalf("LookupEnv = (%q, %v), want (\"hello\", found)", got, st)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, ok := EnvValue(cmd.Process.Pid, "AF_TEST_ABSENT"); ok {
-		t.Errorf("EnvValue found an absent variable")
+	// A variable that is not set, in an environment we CAN read, is
+	// definitively absent — the one case that justifies acting on absence.
+	if _, st := LookupEnv(cmd.Process.Pid, "AF_TEST_ABSENT"); st != EnvAbsent {
+		t.Errorf("LookupEnv(absent var) = %v, want absent", st)
 	}
 }
 
@@ -362,5 +365,66 @@ func TestEnvironDistinguishesAbsentFromUnreadable(t *testing.T) {
 	if env, err := Environ(1 << 30); err == nil {
 		t.Errorf("Environ(nonexistent pid) = (%v, nil), want an error — an unreadable environment "+
 			"must never look like an empty one", env)
+	}
+}
+
+// TestLookupEnvOfForeignProcessIsUnknown exercises the REAL refusal against a
+// real foreign process, on both platforms — no simulation.
+//
+// pid 1 (init/launchd) is root-owned everywhere we ship, so a non-root test may
+// not read its environment. The two platforms refuse differently and that is
+// exactly the point: Linux answers EACCES, while darwin hands back a buffer
+// with argv and NO env — indistinguishable from `env -i`. Both must arrive here
+// as EnvUnknown.
+//
+// If this ever returns EnvAbsent, af is asserting "this variable is not set"
+// about a process it was not allowed to read, and the callers that delete
+// directories and signal processes are acting on it.
+func TestLookupEnvOfForeignProcessIsUnknown(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("running as root: every environment is readable, so no refusal can be observed")
+	}
+	// PATH is set for essentially every process, so EnvAbsent here could only
+	// mean we mistook a refusal for a fact.
+	if _, st := LookupEnv(1, "PATH"); st != EnvUnknown {
+		t.Errorf("LookupEnv(pid 1, PATH) = %v, want unknown: pid 1 is root-owned and its environment "+
+			"is not ours to read, so any definite answer is fabricated", st)
+	}
+}
+
+// TestEnvironOfForeignProcessErrors is the same fact through Environ, and it
+// must wrap ErrEnvUnreadable so callers can tell "denied" from "empty".
+func TestEnvironOfForeignProcessErrors(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("running as root: every environment is readable")
+	}
+	env, err := Environ(1)
+	if err == nil {
+		t.Fatalf("Environ(pid 1) = %q, nil — want an error; a refused read must not look like a result", env)
+	}
+	if !errors.Is(err, ErrEnvUnreadable) {
+		t.Errorf("Environ(pid 1) error = %v, want it to wrap ErrEnvUnreadable so callers can classify it", err)
+	}
+}
+
+// TestLookupEnvOfOwnProcessIsAuthoritative is the other half: for a process we
+// DO own, both answers must be definite. If the guard above were too broad it
+// would make every read unknown, and af would stop being able to identify its
+// own orphans at all — a silent, total loss of the capability.
+func TestLookupEnvOfOwnProcessIsAuthoritative(t *testing.T) {
+	// PATH, not a t.Setenv marker: this reads the process's INITIAL
+	// environment, which is fixed at exec and cannot be changed from inside
+	// (that immutability is exactly why ancestry markers are trustworthy). A
+	// t.Setenv here would not appear and the test would fail for a reason that
+	// has nothing to do with what it asserts.
+	if _, ok := os.LookupEnv("PATH"); !ok {
+		t.Skip("no PATH in this environment; nothing definite to assert against")
+	}
+	if v, st := LookupEnv(os.Getpid(), "PATH"); st != EnvFound || v == "" {
+		t.Errorf("LookupEnv(self, PATH) = (%q, %v), want a value and found", v, st)
+	}
+	if _, st := LookupEnv(os.Getpid(), "AF_TEST_DEFINITELY_NOT_SET_XYZ"); st != EnvAbsent {
+		t.Errorf("LookupEnv(self, unset var) = %v, want absent — our own environment IS readable, "+
+			"so an unset variable is a fact we may act on", st)
 	}
 }

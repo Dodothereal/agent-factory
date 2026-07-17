@@ -185,11 +185,17 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 		if ctx.selfAncestors[pid] {
 			continue
 		}
-		if name, ok := proctree.EnvValue(pid, tmux.EnvMarkerSession); ok && name != "" {
+		// EnvUnknown must NOT land in `marked`: that set is the killable
+		// candidate pool, and a process we could not read is a process we
+		// cannot claim is ours. It falls through to the report-only paths
+		// below, which is the safe direction — we under-report an orphan
+		// rather than act on one we never identified.
+		name, nameStatus := proctree.LookupEnv(pid, tmux.EnvMarkerSession)
+		if nameStatus == proctree.EnvFound && name != "" {
 			marked[name] = append(marked[name], p)
 			continue
 		}
-		if tmuxEnv, ok := proctree.EnvValue(pid, "TMUX"); ok && tmuxServerDead(ctx, tmuxEnv) {
+		if tmuxEnv, st := proctree.LookupEnv(pid, "TMUX"); st == proctree.EnvFound && tmuxServerDead(ctx, tmuxEnv) {
 			possibles = append(possibles, p)
 		}
 	}
@@ -221,7 +227,12 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 			// to this server's live list, so its perfectly healthy processes
 			// would otherwise masquerade as verified orphans here. Foreign
 			// or missing AF_HOME downgrades to report-only.
-			home, hasHome := proctree.EnvValue(p.PID, tmux.EnvMarkerHome)
+			// Only EnvFound may arm the kill. EnvUnknown (a denied or
+			// redacted read) falls to the default arm — report-only —
+			// because "I could not read its home" is not "its home is
+			// mine".
+			home, homeStatus := proctree.LookupEnv(p.PID, tmux.EnvMarkerHome)
+			hasHome := homeStatus == proctree.EnvFound
 			switch {
 			case hasHome && filepath.Clean(home) == filepath.Clean(ctx.opts.ConfigDir):
 				report.Findings = append(report.Findings, Finding{
@@ -358,7 +369,7 @@ func checkLeakedTmuxSessions(ctx *scanContext, report *Report) {
 	for _, name := range leaked {
 		origin := "no ancestry marker"
 		if procs := tmux.SessionProcessTrees(ctx.opts.Exec, name); len(procs) > 0 {
-			if home, ok := proctree.EnvValue(procs[0].PID, tmux.EnvMarkerHome); ok {
+			if home, st := proctree.LookupEnv(procs[0].PID, tmux.EnvMarkerHome); st == proctree.EnvFound {
 				if filepath.Clean(home) == filepath.Clean(ctx.opts.ConfigDir) {
 					origin = "created by this install"
 				} else {
@@ -432,7 +443,7 @@ var afHomeMarkers = []string{
 func checkStaleTempHomes(ctx *scanContext, report *Report) {
 	tempDir := filepath.Clean(ctx.opts.TempDir)
 	activeHome := filepath.Clean(ctx.opts.ConfigDir)
-	homesInUse := processReferencedHomes(ctx.snap)
+	homesInUse, unreadableProcs := processReferencedHomes(ctx.snap)
 	tmuxHomesInUse := liveTmuxHomes(ctx)
 
 	for _, dir := range candidateTempHomes(tempDir) {
@@ -440,7 +451,7 @@ func checkStaleTempHomes(ctx *scanContext, report *Report) {
 		if dir == activeHome || !isAFHome(dir) {
 			continue
 		}
-		if reason := tempHomeInUseReason(dir, homesInUse, tmuxHomesInUse); reason != "" {
+		if reason := tempHomeInUseReason(dir, homesInUse, tmuxHomesInUse, unreadableProcs); reason != "" {
 			report.Pass(sectionProcesses, "temp home", fmt.Sprintf("%s is in use (%s)", dir, reason))
 			continue
 		}
@@ -504,17 +515,67 @@ func isAFHome(dir string) bool {
 	return found >= 2
 }
 
-func processReferencedHomes(snap map[int]proctree.Process) map[string]bool {
-	homes := map[string]bool{}
+// processReferencedHomes returns the AF homes live processes name in their
+// environment, AND the number of processes whose environment could not be read.
+//
+// The second return is the whole point, and dropping it would restore a
+// DESTRUCTIVE bug. This feeds tempHomeInUseReason, whose negative — "no process
+// references this home" — is the predicate for os.RemoveAll. A process whose
+// environment we could not read might be using the home; if its unreadability
+// is silently folded into "does not reference it", doctor --fix deletes a home
+// that is in use, on the strength of a read that was denied.
+//
+// This is not hypothetical on darwin: the kernel redacts a foreign process's
+// environment and the buffer looks identical to one with no variables at all
+// (see internal/proctree's darwin readEnviron). Linux says EACCES honestly, but
+// the caller cannot depend on the platform to be honest for it.
+//
+// Only OUR OWN processes count toward unreadable. A home under this user's
+// 0700 temp dir cannot be in use by another user's process, so a foreign
+// process being unreadable tells us nothing we needed to know — and counting it
+// would make --fix refuse forever on any real machine, where most of the
+// process table belongs to root.
+func processReferencedHomes(snap map[int]proctree.Process) (homes map[string]bool, unreadable int) {
+	homes = map[string]bool{}
 	if snap == nil {
-		return homes
+		return homes, 0
 	}
+	self := os.Getuid()
 	for pid := range snap {
-		if home, ok := proctree.EnvValue(pid, "AGENT_FACTORY_HOME"); ok && home != "" {
-			homes[filepath.Clean(home)] = true
+		home, status := proctree.LookupEnv(pid, "AGENT_FACTORY_HOME")
+		switch status {
+		case proctree.EnvFound:
+			if home != "" {
+				homes[filepath.Clean(home)] = true
+			}
+		case proctree.EnvAbsent:
+			// Read, and it names no home: it cannot be using one.
+		default:
+			// EnvUnknown. Narrow it to the processes whose unreadability
+			// actually costs us knowledge, or --fix would refuse forever:
+			// on a real machine most of the table is root's, and darwin
+			// redacts every one of those environments.
+			uid, ok := proctree.UID(pid)
+			switch {
+			case !ok:
+				// No credentials at all means the process is gone — it was
+				// in the snapshot and has since exited. A dead process uses
+				// nothing, so its silence costs us nothing. (Ownership comes
+				// from the process table, which is readable for ANY process
+				// on both platforms, so a failure here is absence of the
+				// process rather than absence of permission.)
+			case uid != self:
+				// Another user's process. It cannot be using a home under
+				// this user's 0700 temp dir, so whether we can read its
+				// environment is irrelevant to the question being asked.
+			default:
+				// Ours, alive, and unreadable: precisely the case we cannot
+				// rule out.
+				unreadable++
+			}
 		}
 	}
-	return homes
+	return homes, unreadable
 }
 
 func liveTmuxHomes(ctx *scanContext) map[string]bool {
@@ -575,13 +636,22 @@ func tempHomeDaemonLiveness(dir string) tempHomeDaemonStatus {
 	return tempHomeDaemonAbsentOrDead
 }
 
-func tempHomeInUseReason(dir string, processHomes, tmuxHomes map[string]bool) string {
+// tempHomeInUseReason returns why dir must not be removed, or "" when it is
+// provably unused. unreadableProcs is how many of this user's processes have an
+// environment we could not read: each one is a process that MIGHT reference
+// dir, so a non-zero count means "unused" cannot be proven and the directory
+// stays. That mirrors the tempHomeDaemonUnknown arm below — this function
+// already knew that uncertainty is a reason to keep, not to delete.
+func tempHomeInUseReason(dir string, processHomes, tmuxHomes map[string]bool, unreadableProcs int) string {
 	dir = filepath.Clean(dir)
 	switch {
 	case processHomes[dir]:
 		return "live process references it"
 	case tmuxHomes[dir]:
 		return "live tmux session references it"
+	case unreadableProcs > 0:
+		return fmt.Sprintf("%d of this user's processes have an unreadable environment, so nothing proves "+
+			"they are not using it", unreadableProcs)
 	}
 	switch tempHomeDaemonLiveness(dir) {
 	case tempHomeDaemonAlive:
@@ -638,7 +708,8 @@ func staleTempHomeRemoveFix(ctx *scanContext, dir string) func() error {
 		case ctx.snap != nil:
 			return fmt.Errorf("refusing to remove %s: process snapshot failed: %w", dir, err)
 		}
-		if reason := tempHomeInUseReason(dir, processReferencedHomes(snap), liveTmuxHomes(ctx)); reason != "" {
+		freshHomes, freshUnreadable := processReferencedHomes(snap)
+		if reason := tempHomeInUseReason(dir, freshHomes, liveTmuxHomes(ctx), freshUnreadable); reason != "" {
 			return fmt.Errorf("refusing to remove %s: %s", dir, reason)
 		}
 		return os.RemoveAll(dir)
@@ -698,8 +769,17 @@ func checkForeignDaemons(ctx *scanContext, report *Report) {
 		if len(args) == 0 || !daemon.LooksLikeDaemonArgv(args) {
 			continue
 		}
-		home, ok := proctree.EnvValue(pid, "AGENT_FACTORY_HOME")
-		if !ok || home == "" {
+		// A daemon with no AGENT_FACTORY_HOME set resolved the DEFAULT home,
+		// and that is the common case — so EnvAbsent legitimately means
+		// defaultHome. EnvUnknown does NOT: assuming the default for a home we
+		// could not read would report a daemon as serving a home it may have
+		// nothing to do with. Skip it instead; an unreadable daemon is not a
+		// finding we can stand behind.
+		home, homeStatus := proctree.LookupEnv(pid, "AGENT_FACTORY_HOME")
+		switch {
+		case homeStatus == proctree.EnvUnknown:
+			continue
+		case homeStatus == proctree.EnvAbsent || home == "":
 			home = defaultHome
 		}
 		home = filepath.Clean(home)

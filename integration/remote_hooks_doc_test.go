@@ -48,20 +48,41 @@ func TestDocumentedDetachToolExists(t *testing.T) {
 	}
 }
 
-// TestSetsidIsAbsentOnDarwin records the fact the doc fix rests on, so nobody
-// has to take #1946's word for it (or re-litigate it from a Linux box).
+// darwinBaseSystemBinDirs are the directories macOS's own userland ships in.
+// Anything outside them is user-installed (Homebrew, MacPorts, /usr/local),
+// which is a property of one machine and not of the platform.
+var darwinBaseSystemBinDirs = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+
+// TestSetsidIsNotInDarwinsBaseSystem records the fact the doc fix rests on, so
+// nobody has to take #1946's word for it (or re-litigate it from a Linux box).
 //
-// It asserts rather than skips on darwin: if a future macOS ships setsid, this
-// fails and the "setsid does not exist on macOS" reasoning in the doc needs
-// revisiting — which is a conversation worth being forced into, not a silent
-// stale claim.
-func TestSetsidIsAbsentOnDarwin(t *testing.T) {
+// It checks the BASE SYSTEM directories, not $PATH, and that distinction is the
+// whole correctness of the test. A developer or runner may well have setsid
+// installed — `brew install util-linux` puts one on $PATH — and that says
+// nothing about what a Mac user reading our docs has out of the box. Failing on
+// a $PATH hit would mean "I did not find it where I expected" masquerading as
+// "it does not exist", which is the same fabricated-negative shape this PR
+// exists to remove; here it would just point the other way.
+//
+// So a user-installed setsid is reported and tolerated. Only setsid appearing
+// in the BASE SYSTEM would falsify the doc, and that is worth failing over.
+func TestSetsidIsNotInDarwinsBaseSystem(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skipf("records darwin's userland; %s is not the platform in question", runtime.GOOS)
 	}
-	if path, err := exec.LookPath("setsid"); err == nil {
-		t.Errorf("setsid unexpectedly exists on this macOS runner at %s — #1946's premise "+
-			"(setsid is util-linux and absent on darwin) needs re-checking", path)
+	for _, dir := range darwinBaseSystemBinDirs {
+		p := filepath.Join(dir, "setsid")
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("setsid exists in macOS's base system at %s — #1946's premise (setsid is "+
+				"util-linux and ships only on Linux) is no longer true and docs/remote-hooks.md "+
+				"needs re-reading", p)
+		}
+	}
+	// Informational only: a user-installed setsid is normal and irrelevant.
+	if p, err := exec.LookPath("setsid"); err == nil {
+		t.Logf("note: this machine has a user-installed setsid at %s (outside the base system). "+
+			"That does not contradict the doc — a Mac user who has not installed util-linux has no "+
+			"setsid, which is who the recipe is written for.", p)
 	}
 }
 

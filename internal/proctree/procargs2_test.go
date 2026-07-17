@@ -80,8 +80,18 @@ func TestParseProcArgs2NoPadding(t *testing.T) {
 	}
 }
 
-// TestParseProcArgs2EmptyEnv covers a process whose environment was cleared:
-// argv must still parse, and env must come back empty rather than error.
+// TestParseProcArgs2EmptyEnv pins a fact that is easy to misread, so read the
+// caveat: a buffer with no env section parses fine and yields no variables.
+//
+// That is CORRECT here and DANGEROUS one layer up. An env-less buffer is what
+// `env -i cmd` produces — and it is also what darwin produces when it REDACTS a
+// foreign process's environment, without saying so. The two are byte-for-byte
+// identical, so this parse cannot tell them apart and must not pretend to:
+// deciding whether we were allowed to read at all is readEnviron's job
+// (proctree_darwin.go's envPermitted), not the parser's.
+//
+// An earlier version of this test asserted "env must come back empty rather
+// than error" as if empty were proof of absence. It is not proof of anything.
 func TestParseProcArgs2EmptyEnv(t *testing.T) {
 	buf := buildProcArgs2("/bin/x", []string{"x"}, nil, 1)
 	argv, env, err := parseProcArgs2(buf)

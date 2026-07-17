@@ -40,6 +40,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -275,18 +276,79 @@ func CPUFraction(p Process) (frac float64, ageSeconds float64, err error) {
 	return cpu.Seconds() / age, age, nil
 }
 
-// Environ returns the process's initial environment as "KEY=VALUE" strings.
+// ErrEnvUnreadable is returned when a process's environment could not be read.
 //
-// It exists alongside EnvValue because some callers must distinguish "the
-// environment was readable and the variable is absent" from "the environment
-// was unreadable" — EnvValue folds both into false, and for `af reset` that
-// difference decides whether a daemon is left alone or stopped
-// (daemon/stopall.go's daemonHomeEnv). An error means unreadable; an empty
-// result with a nil error means a process with an empty environment.
+// It means "I was not allowed to look", NEVER "the variable is not set". The
+// difference is the whole reason this error exists: see EnvStatus.
+var ErrEnvUnreadable = errors.New("proctree: the process environment could not be read")
+
+// EnvStatus is the outcome of an environment probe. There are THREE, not two,
+// and the third is the point.
+//
+// A (value, bool) probe cannot say "I could not tell you". It can only say
+// found or not-found, so a DENIED read arrives at the caller wearing the same
+// face as a definite negative — and the caller then acts on a fact nobody
+// established. That is how a redacted read becomes a deletion: see
+// doctor/checks.go's processReferencedHomes, where "no process references this
+// home" is the predicate for os.RemoveAll.
+//
+// This is #1962's shape ("a bool cannot say unknown"), on the platform we just
+// gained the ability to test.
+type EnvStatus int
+
+const (
+	// EnvUnknown means the environment could not be read: denied, redacted,
+	// or the process is gone. The variable may or may not be set — we do not
+	// know, and neither does the caller.
+	//
+	// It is the ZERO VALUE deliberately. A forgotten assignment, an
+	// unhandled switch arm, or a zero-valued struct field therefore means
+	// "unknown" rather than "definitely absent", so the failure mode of
+	// sloppiness is caution instead of a fabricated negative.
+	EnvUnknown EnvStatus = iota
+	// EnvFound means the environment was read and the variable is set.
+	EnvFound
+	// EnvAbsent means the environment was READ and the variable is
+	// definitively not in it. Only this justifies acting on the variable's
+	// absence.
+	EnvAbsent
+)
+
+func (s EnvStatus) String() string {
+	switch s {
+	case EnvFound:
+		return "found"
+	case EnvAbsent:
+		return "absent"
+	default:
+		return "unknown"
+	}
+}
+
+// LookupEnv reads key from the process's initial environment and reports which
+// of the three things happened. Callers MUST handle EnvUnknown explicitly and
+// must never collapse it into EnvAbsent.
 //
 // The environment reflects the process's *initial* state — exactly what we want
 // for ancestry markers, since a process cannot retroactively lose the marker it
 // inherited.
+func LookupEnv(pid int, key string) (string, EnvStatus) {
+	env, err := readEnviron(pid)
+	if err != nil {
+		return "", EnvUnknown
+	}
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return kv[len(prefix):], EnvFound
+		}
+	}
+	return "", EnvAbsent
+}
+
+// Environ returns the process's initial environment as "KEY=VALUE" strings, or
+// an error wrapping ErrEnvUnreadable when it could not be read. An empty result
+// with a nil error is a process whose environment really is empty.
 func Environ(pid int) ([]string, error) {
 	return readEnviron(pid)
 }
@@ -299,23 +361,17 @@ func UID(pid int) (int, bool) {
 	return readUID(pid)
 }
 
-// EnvValue reads key from the process's initial environment. Returns
-// ("", false) when the variable is absent or the environment is unreadable
-// (different UID, kernel thread, or the process exited). Callers that must tell
-// those apart want Environ.
-func EnvValue(pid int, key string) (string, bool) {
-	env, err := readEnviron(pid)
-	if err != nil {
-		return "", false
-	}
-	prefix := key + "="
-	for _, kv := range env {
-		if len(kv) >= len(prefix) && kv[:len(prefix)] == prefix {
-			return kv[len(prefix):], true
-		}
-	}
-	return "", false
-}
+// EnvValue is DELETED, deliberately. Do not reintroduce it.
+//
+// It was `func EnvValue(pid int, key string) (string, bool)`, and the bool was
+// the bug: it collapsed "the variable is not set" and "I was not allowed to
+// read the environment" into one false. Every caller then treated a denied read
+// as a definite negative — including processReferencedHomes, whose negative is
+// the predicate for deleting a directory.
+//
+// A two-valued answer to a three-valued question cannot be used safely, so the
+// fix is not a careful caller: it is the removal of the API that made the
+// mistake expressible. Use LookupEnv and handle EnvUnknown.
 
 // Argv returns the process's argument vector with argument BOUNDARIES intact,
 // or nil when it cannot be read.

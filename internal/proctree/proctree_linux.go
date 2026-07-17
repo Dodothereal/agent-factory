@@ -167,10 +167,16 @@ func readUID(pid int) (int, bool) {
 }
 
 // readEnviron reads /proc/<pid>/environ and splits it on its NUL separators.
+//
+// Linux needs no permission gate of its own (compare the darwin backend, which
+// does): /proc/<pid>/environ is mode 0400 owned by the process, so a refusal
+// arrives honestly as EACCES rather than as a silently empty result. The error
+// is wrapped in ErrEnvUnreadable so callers classify it as "could not read"
+// rather than "not set" — the distinction the reaping paths turn on.
 func readEnviron(pid int) ([]string, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrEnvUnreadable, err)
 	}
 	return splitNUL(data), nil
 }

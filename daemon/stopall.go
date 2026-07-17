@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
@@ -297,17 +296,24 @@ func processUID(pid int) (int, bool) {
 // "absent" and "unreadable" into one false, and the whole point of this
 // function is that those two must not be confused.
 func daemonHomeEnv(pid int) (string, bool) {
-	env, err := proctree.Environ(pid)
-	if err != nil {
+	home, status := proctree.LookupEnv(pid, "AGENT_FACTORY_HOME")
+	switch status {
+	case proctree.EnvFound:
+		return home, true
+	case proctree.EnvAbsent:
+		// READ, and the variable genuinely is not set — so this daemon
+		// resolved the DEFAULT home. This is the common case and must keep
+		// working: almost nobody sets AGENT_FACTORY_HOME, and treating it as
+		// unknown would skip exactly the everyday stale daemon reset exists
+		// to kill.
+		return "", true
+	default:
+		// EnvUnknown. NOT "unset": we were not allowed to look. Returning
+		// ("", true) here would resolve the DEFAULT home, and if that happens
+		// to be ours we would SIGTERM a daemon whose home we never read. The
+		// caller turns this into daemonUnverifiable and leaves it alone.
 		return "", false
 	}
-	const key = "AGENT_FACTORY_HOME="
-	for _, kv := range env {
-		if strings.HasPrefix(kv, key) {
-			return string(kv[len(key):]), true
-		}
-	}
-	return "", true
 }
 
 // RemoveRuntimeSockets unlinks the Unix sockets under the AF home that a client
