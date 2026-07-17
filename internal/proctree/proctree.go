@@ -1,123 +1,93 @@
-// Package proctree inspects the local process table via /proc. It exists so
-// session teardown can reap every descendant of a tmux pane (#1104) and so
-// `af doctor` can trace leaked processes back to the session that spawned
-// them.
+// Package proctree inspects the local process table. It exists so session
+// teardown can reap every descendant of a tmux pane (#1104) and so `af doctor`
+// can trace leaked processes back to the session that spawned them.
 //
 // Every operation that signals a process guards against PID reuse by pairing
-// the PID with its kernel start time (/proc/<pid>/stat field 22): a
-// (pid, starttime) pair names a process *instance*, not just a slot. A PID
-// that has been recycled since the snapshot fails the identity check and is
-// never signalled.
+// the PID with a platform-defined start identifier: a (pid, StartID) pair names
+// a process *instance*, not just a slot. A PID that has been recycled since the
+// snapshot fails the identity check and is never signalled.
 //
-// On non-Linux platforms (no /proc) Snapshot returns an error and callers
-// degrade to doing nothing — reaping and doctor scans are best-effort
-// diagnostics, never load-bearing for correctness.
+// # Platform support
+//
+// The process table is read through a per-platform backend, selected by build
+// tag: proctree_linux.go reads /proc, proctree_darwin.go reads the kernel's
+// sysctl process table. A platform with neither gets proctree_other.go, whose
+// every entry point fails with ErrUnsupportedPlatform.
+//
+// That structure is the point of this package's shape, not an accident of it.
+// This is a DIAGNOSTIC layer, and the worst thing a diagnostic layer can do is
+// answer "nothing found" when the truth is "I cannot look" — a caller cannot
+// tell the two apart, so blindness reads as health. Before #1939 this package
+// was /proc-only with no build tag: on darwin Snapshot() failed on every call,
+// session/tmux/reap.go swallowed the error, and `af doctor` reported a clean
+// bill from an empty snapshot. It had been shipping that way to every macOS
+// user for as long as we have shipped darwin binaries.
+//
+// Two rules keep that from coming back, and both are load-bearing:
+//
+//  1. A platform we cannot read must not COMPILE, rather than silently no-op.
+//     proctree_other.go exists to be a loud failure on any future GOOS, and its
+//     errors are unconditional — there is no path through it that reports an
+//     empty process table as success.
+//  2. "I cannot see" must be REPORTABLE, so callers can say it out loud.
+//     ErrUnsupportedPlatform is distinguishable with errors.Is, and doctor
+//     renders a failed Snapshot as a FAIL row rather than omitting the check
+//     (doctor/doctor.go). Never reintroduce a caller that maps a Snapshot error
+//     to "no processes".
 package proctree
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 )
 
-// clkTck is the kernel clock-tick rate (_SC_CLK_TCK) used to convert
-// /proc stat fields to seconds. It is 100 on every mainstream Linux
-// configuration; Go's runtime makes the same assumption. Only used for
-// approximate CPU/age reporting, never for identity checks.
-const clkTck = 100
+// ErrUnsupportedPlatform is returned by every read entry point on a platform
+// with no process-table backend. Callers that can degrade must report it —
+// never treat it as an empty result. Test with errors.Is.
+var ErrUnsupportedPlatform = errors.New("proctree: reading the process table is not supported on this platform")
 
 // Process identifies one live process at snapshot time.
 type Process struct {
 	PID  int
 	PPID int
-	// StartTicks is /proc/<pid>/stat field 22 (starttime): clock ticks
-	// between boot and process start. Together with PID it uniquely
-	// identifies a process instance until reboot.
-	StartTicks uint64
-	// SID is the kernel session id (stat field 6). Every process spawned
-	// inside a tmux pane shares the pane root's SID unless it called
-	// setsid, so SID membership proves pane ancestry even after a process
-	// is reparented to init.
+	// StartID is an opaque, platform-defined process start stamp. Together
+	// with PID it uniquely identifies a process instance until reboot; it is
+	// compared for EQUALITY only and its units differ per platform (Linux:
+	// clock ticks since boot, from /proc/<pid>/stat field 22; darwin:
+	// microseconds since the epoch, from kinfo_proc's p_starttime). Never do
+	// arithmetic on it — use StartedAt for anything time-shaped.
+	StartID uint64
+	// StartedAt is when the process started, in wall-clock time. Derived by
+	// the platform backend so age arithmetic is portable.
+	StartedAt time.Time
+	// SID is the kernel session id. Every process spawned inside a tmux pane
+	// shares the pane root's SID unless it called setsid, so SID membership
+	// proves pane ancestry even after a process is reparented to init.
 	SID int
-	// Comm is the kernel task name (stat field 2, max 15 chars).
+	// Comm is the kernel task name (truncated by the kernel: 15 chars on
+	// Linux, 16 on darwin).
 	Comm string
-	// UTicks and STicks are cumulative user/system CPU ticks (stat
-	// fields 14/15) at snapshot time.
-	UTicks uint64
-	STicks uint64
 }
+
+// sidUnknown is the SID of a process whose kernel session id could not be
+// read. It is deliberately not 0: 0 is a real value (kernel threads carry it),
+// so reusing it would make "I could not tell" indistinguishable from a fact,
+// and SessionMembers would then hand every unreadable process to the caller as
+// a session member. See SessionMembers.
+const sidUnknown = -1
 
 // Snapshot reads the whole process table once. The result is a point-in-time
 // view: processes may die (or PIDs be recycled) immediately after. Callers
 // must use Signal/AliveSame — which re-verify identity — before acting on an
 // entry.
+//
+// An error means the table could not be READ, which is never the same fact as
+// "no processes are running": report it, do not treat it as an empty map.
 func Snapshot() (map[int]Process, error) {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return nil, fmt.Errorf("reading /proc: %w", err)
-	}
-	procs := make(map[int]Process, len(entries))
-	for _, e := range entries {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid <= 0 {
-			continue
-		}
-		p, err := readStat(pid)
-		if err != nil {
-			// Process exited between ReadDir and the stat read; skip.
-			continue
-		}
-		procs[pid] = p
-	}
-	return procs, nil
-}
-
-// readStat parses /proc/<pid>/stat. Format: `pid (comm) state ppid ...`.
-// Comm may itself contain spaces and ')' — the parse anchors on the LAST ')'.
-func readStat(pid int) (Process, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return Process{}, err
-	}
-	open := bytes.IndexByte(data, '(')
-	close_ := bytes.LastIndexByte(data, ')')
-	if open < 0 || close_ < open || close_+2 > len(data) {
-		return Process{}, fmt.Errorf("malformed stat for pid %d", pid)
-	}
-	comm := string(data[open+1 : close_])
-	fields := strings.Fields(string(data[close_+2:]))
-	// fields[0] is stat field 3 (state); stat field N lives at fields[N-3].
-	const (
-		idxPPID  = 4 - 3
-		idxSID   = 6 - 3
-		idxUtime = 14 - 3
-		idxStime = 15 - 3
-		idxStart = 22 - 3
-	)
-	if len(fields) <= idxStart {
-		return Process{}, fmt.Errorf("truncated stat for pid %d", pid)
-	}
-	ppid, err := strconv.Atoi(fields[idxPPID])
-	if err != nil {
-		return Process{}, fmt.Errorf("bad ppid for pid %d: %w", pid, err)
-	}
-	sid, err := strconv.Atoi(fields[idxSID])
-	if err != nil {
-		return Process{}, fmt.Errorf("bad sid for pid %d: %w", pid, err)
-	}
-	start, err := strconv.ParseUint(fields[idxStart], 10, 64)
-	if err != nil {
-		return Process{}, fmt.Errorf("bad starttime for pid %d: %w", pid, err)
-	}
-	// CPU counters are for reporting only; a parse failure degrades to 0.
-	utime, _ := strconv.ParseUint(fields[idxUtime], 10, 64)
-	stime, _ := strconv.ParseUint(fields[idxStime], 10, 64)
-	return Process{PID: pid, PPID: ppid, SID: sid, StartTicks: start, Comm: comm, UTicks: utime, STicks: stime}, nil
+	return snapshot()
 }
 
 // TreeOf returns root plus every descendant of root present in snap, in BFS
@@ -153,7 +123,16 @@ func TreeOf(snap map[int]Process, root int) []Process {
 // sid. Complements TreeOf: a pane descendant that was reparented to init
 // (its spawner exited first) drops out of the ppid tree but keeps the pane
 // root's SID unless it called setsid.
+//
+// A non-positive sid matches NOTHING, and that is a safety property rather
+// than an edge case. The result of this function flows into KillEscalating
+// (session/tmux/reap.go), so "every process whose session id I could not read"
+// must never be answerable as a set: sidUnknown and 0 (kernel threads) are
+// both excluded, on both platforms.
 func SessionMembers(snap map[int]Process, sid int) []Process {
+	if sid <= 0 {
+		return nil
+	}
 	var members []Process
 	for _, p := range snap {
 		if p.SID == sid {
@@ -163,14 +142,14 @@ func SessionMembers(snap map[int]Process, sid int) []Process {
 	return members
 }
 
-// AliveSame reports whether the same process instance (matching PID and
-// start time) is still running.
+// AliveSame reports whether the same process instance (matching PID and start
+// identifier) is still running.
 func AliveSame(p Process) bool {
-	cur, err := readStat(p.PID)
+	cur, err := readProc(p.PID)
 	if err != nil {
 		return false
 	}
-	return cur.StartTicks == p.StartTicks
+	return cur.StartID == p.StartID
 }
 
 // ErrIdentityChanged is returned by Signal when the PID no longer names the
@@ -264,59 +243,88 @@ func KillEscalating(procs []Process, grace, termWait time.Duration, logf func(fo
 	return remaining
 }
 
+// ErrCPUUnknown is returned by CPUFraction when the kernel would not report
+// the process's CPU time (typically another user's process). It is distinct
+// from a zero fraction: "not measurable" and "idle" are different findings,
+// and only one of them means the caller may stop looking.
+var ErrCPUUnknown = errors.New("proctree: cpu time is not readable for this process")
+
 // CPUFraction returns the process's lifetime-average CPU usage as a fraction
 // of one core (1.0 = a full core since it started), plus its age in seconds.
-// Uses /proc/uptime; returns (0, 0, error) when that is unreadable. A brand
-// new process (age < 1s) reports 0 to avoid a noisy division.
+// A brand new process (age < 1s) reports 0 to avoid a noisy division.
+//
+// The CPU counter is read fresh rather than carried on Process: only doctor
+// asks for it, and making it a snapshot field would charge every teardown reap
+// for a number it never looks at.
+//
+// An unreadable counter is an ERROR (ErrCPUUnknown), never a 0.0 fraction.
+// Doctor uses this to find processes pegging a core, so "I could not measure"
+// and "measured, idle" must not arrive at the caller wearing the same face.
 func CPUFraction(p Process) (frac float64, ageSeconds float64, err error) {
-	data, err := os.ReadFile("/proc/uptime")
+	if p.StartedAt.IsZero() {
+		return 0, 0, errors.New("proctree: process has no start time")
+	}
+	age := time.Since(p.StartedAt).Seconds()
+	cpu, err := readCPUTime(p.PID)
 	if err != nil {
-		return 0, 0, fmt.Errorf("reading /proc/uptime: %w", err)
+		return 0, age, fmt.Errorf("%w: %v", ErrCPUUnknown, err)
 	}
-	fields := strings.Fields(string(data))
-	if len(fields) == 0 {
-		return 0, 0, errors.New("malformed /proc/uptime")
-	}
-	uptime, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("malformed /proc/uptime: %w", err)
-	}
-	age := uptime - float64(p.StartTicks)/clkTck
 	if age < 1 {
 		return 0, age, nil
 	}
-	busy := float64(p.UTicks+p.STicks) / clkTck
-	return busy / age, age, nil
+	return cpu.Seconds() / age, age, nil
 }
 
-// EnvValue reads key from /proc/<pid>/environ. Returns ("", false) when the
-// variable is absent or the environ is unreadable (different UID, kernel
-// thread, or the process exited). The environ reflects the process's
-// *initial* environment — exactly what we want for ancestry markers, since a
-// process cannot retroactively lose the marker it inherited.
+// EnvValue reads key from the process's initial environment. Returns
+// ("", false) when the variable is absent or the environment is unreadable
+// (different UID, kernel thread, or the process exited). The environment
+// reflects the process's *initial* state — exactly what we want for ancestry
+// markers, since a process cannot retroactively lose the marker it inherited.
 func EnvValue(pid int, key string) (string, bool) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	env, err := readEnviron(pid)
 	if err != nil {
 		return "", false
 	}
-	prefix := []byte(key + "=")
-	for _, kv := range bytes.Split(data, []byte{0}) {
-		if bytes.HasPrefix(kv, prefix) {
-			return string(kv[len(prefix):]), true
+	prefix := key + "="
+	for _, kv := range env {
+		if len(kv) >= len(prefix) && kv[:len(prefix)] == prefix {
+			return kv[len(prefix):], true
 		}
 	}
 	return "", false
 }
 
-// Cmdline returns the process's argv joined with spaces, or "" when
-// unreadable. For kernel threads (empty cmdline) it returns "". This is a
-// lossy, display-oriented view: it collapses argv boundaries, so a binary path
-// containing spaces cannot be recovered from it. Do not use it for
-// classification that depends on argv boundaries (#1214).
-func Cmdline(pid int) string {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+// Argv returns the process's argument vector with argument BOUNDARIES intact,
+// or nil when it cannot be read.
+//
+// The boundaries are the whole point: an install path containing a space
+// ("/Users/John Smith/.local/bin/af") is one argv entry, and any source that
+// hands back a pre-joined string has already destroyed the only evidence of
+// that. Re-splitting such a string on whitespace yields argv[0] = "/Users/John"
+// — which is how spaced-install daemon detection broke on darwin (#1942) while
+// working on Linux, where /proc/<pid>/cmdline preserved the NULs. Callers that
+// classify a process by its binary name MUST use this, never Cmdline.
+func Argv(pid int) []string {
+	argv, err := readArgv(pid)
 	if err != nil {
+		return nil
+	}
+	return argv
+}
+
+// Cmdline returns the process's argv joined with spaces, or "" when
+// unreadable. For kernel threads (empty argv) it returns "". This is a lossy,
+// display-oriented view: it collapses argv boundaries, so a binary path
+// containing spaces cannot be recovered from it. Do not use it for
+// classification that depends on argv boundaries — use Argv (#1214, #1942).
+func Cmdline(pid int) string {
+	argv := Argv(pid)
+	if len(argv) == 0 {
 		return ""
 	}
-	return strings.TrimSpace(string(bytes.ReplaceAll(data, []byte{0}, []byte{' '})))
+	out := argv[0]
+	for _, a := range argv[1:] {
+		out += " " + a
+	}
+	return out
 }

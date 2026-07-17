@@ -2,10 +2,12 @@ package doctor
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -134,7 +136,41 @@ func checkDaemonHealth(ctx *scanContext, report *Report) {
 // marker + live session but outside its pane trees = escaped (report-only);
 // no marker but a TMUX env var pointing at a dead server = possible orphan
 // (report-only — could belong to any tmux, not necessarily agent-factory).
+// checkProcessInspection reports whether doctor can see the process table at
+// all, and it must run BEFORE every check that reads ctx.snap.
+//
+// This is the check that exists because of what its absence did (#1939).
+// proctree was /proc-only with no darwin backend, so on macOS every snapshot
+// failed, Run discarded the error, and the process checks below returned early
+// on a nil snap. Nothing was reported — not a warning, not a note — so `af
+// doctor` printed a clean report on a machine it had never managed to inspect.
+// Every macOS user who ran doctor to ask "are there orphaned processes?" was
+// told "no" by a program that could not have known either way.
+//
+// So blindness gets its own row, and that row is a FAIL: it contributes to the
+// exit code, because "I could not look" is a broken doctor, not a healthy
+// machine. Do not soften this to a Warn, and do not let the process checks
+// below start reporting emptiness as health.
+func checkProcessInspection(ctx *scanContext, report *Report) {
+	if ctx.snap != nil {
+		report.Pass(sectionProcesses, "process-inspection",
+			fmt.Sprintf("read the process table (%d processes)", len(ctx.snap)))
+		return
+	}
+	detail := fmt.Sprintf("cannot read the process table on %s, so the orphan, escaped-process and "+
+		"runaway-CPU checks below could not run: %v", runtime.GOOS, ctx.snapErr)
+	remediation := "the checks that depend on the process table are UNKNOWN, not clean — " +
+		"do not read this report as evidence that no processes leaked"
+	if errors.Is(ctx.snapErr, proctree.ErrUnsupportedPlatform) {
+		remediation = fmt.Sprintf("af has no process-table backend for %s; the process checks cannot run here "+
+			"and this report says nothing about leaked processes", runtime.GOOS)
+	}
+	report.Fail(sectionProcesses, "process-inspection", detail, remediation)
+}
+
 func checkOrphanedProcesses(ctx *scanContext, report *Report) {
+	// Silent only because checkProcessInspection already reported the
+	// blindness as a FAIL. Never make this branch the whole story again.
 	if ctx.snap == nil {
 		return
 	}
@@ -278,6 +314,8 @@ func tmuxServerDead(ctx *scanContext, tmuxEnv string) bool {
 // checkRunawayChildren reports (never kills) descendants of live af_
 // sessions that have averaged a pegged core for an extended period.
 func checkRunawayChildren(ctx *scanContext, report *Report) {
+	// See checkOrphanedProcesses: blindness is reported once, by
+	// checkProcessInspection, rather than swallowed here.
 	if ctx.snap == nil {
 		return
 	}

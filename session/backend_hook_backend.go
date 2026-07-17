@@ -121,6 +121,37 @@ func (p *hookProvisioner) provision() (ProvisionResult, error) {
 	}, nil
 }
 
+// hookOutputSuffix renders a hook script's combined output for an error
+// message, and says so explicitly when there was none.
+//
+// launch_cmd runs on the user's own infrastructure, so its output is the ONLY
+// window onto what went wrong out there — af has no other source. When a Mac
+// user's script died on `setsid: command not found`, that line was the entire
+// diagnosis, and everything af could usefully say was a quote of it (#1946).
+//
+// Two failure modes get named rather than left to inference:
+//
+//   - Empty output. "launch_cmd failed: exit status 1" with nothing after it
+//     reads like af truncated something. Saying the script printed nothing tells
+//     the reader where to look next — their script's own error handling — rather
+//     than at af.
+//   - The timeout. exec.CommandContext kills the child on ctx expiry, and the
+//     error it returns is "signal: killed", which sounds like a crash. It is not:
+//     it is us, on a budget the user cannot see from that message.
+func hookOutputSuffix(ctx context.Context, out []byte) string {
+	var b strings.Builder
+	if ctx.Err() != nil {
+		fmt.Fprintf(&b, " (af stopped it after %s)", hookLaunchTimeout)
+	}
+	if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
+		fmt.Fprintf(&b, "; its output was:\n%s", trimmed)
+	} else {
+		b.WriteString("; it printed nothing — a hook script must report its own errors, " +
+			"or the cause reaches nobody (see docs/remote-hooks.md)")
+	}
+	return b.String()
+}
+
 // launch runs the user's launch_cmd with the provision spec as flags, then
 // recovers the {url,token} JSON it echoes (stderr may interleave progress, so
 // extractJSON pulls the object out of the combined output, mirroring how
@@ -145,7 +176,8 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 	defer cancel()
 	out, err := exec.CommandContext(ctx, p.hooks.LaunchCmd, args...).CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("launch_cmd failed: %s: %w", strings.TrimSpace(string(out)), err)
+		return nil, fmt.Errorf("launch_cmd (%s) failed: %w%s", p.hooks.LaunchCmd, err,
+			hookOutputSuffix(ctx, out))
 	}
 	// launch_cmd exited 0, so it may have provisioned a sandbox; from here any
 	// failure must trigger the delete_cmd reap (via the caller's p.reap()).
@@ -153,7 +185,8 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 
 	jsonStr := extractJSON(string(out))
 	if jsonStr == "" {
-		return nil, fmt.Errorf("launch_cmd returned no {\"url\",\"token\"} JSON in its output (see docs/remote-hooks.md for the recipe): %s", strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("launch_cmd (%s) exited 0 but printed no {\"url\",\"token\"} JSON "+
+			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.LaunchCmd, hookOutputSuffix(ctx, out))
 	}
 	var ej hookEndpointJSON
 	if err := json.Unmarshal([]byte(jsonStr), &ej); err != nil {
