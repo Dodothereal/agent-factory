@@ -142,6 +142,7 @@ func (h helpTypeGeneral) toContent() string {
 		}},
 		{title: "Configuration:", rows: []helpRow{
 			{helpKey(keys.KeyHooks), "Open the worktree hooks editor"},
+			{helpKey(keys.KeyConfigEditor), "Open the global config editor"},
 		}},
 		{title: "GitHub PR:", rows: []helpRow{
 			{helpKey(keys.KeyOpenPR), "Open PR in browser"},

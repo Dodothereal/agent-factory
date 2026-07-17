@@ -52,6 +52,7 @@ func TestDefaultMapsMatchApprovedKeymap(t *testing.T) {
 		"p":         KeyOpenPR,
 		"y":         KeyCopyPR,
 		"e":         KeyHooks,
+		",":         KeyConfigEditor,
 		"ctrl+p":    KeySwitchProject,
 		"h":         KeyLeft,
 		"left":      KeyLeft,

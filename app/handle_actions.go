@@ -86,6 +86,10 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 	case keys.KeyHooks:
 		return m.showHooksOverlay()
 
+	// Global config editor (",")
+	case keys.KeyConfigEditor:
+		return m.showConfigEditor()
+
 	// PR actions
 	case keys.KeyOpenPR:
 		return m.handleOpenPR()
