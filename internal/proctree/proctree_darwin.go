@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
 	"syscall"
 	"time"
 	"unsafe"
@@ -129,68 +128,32 @@ func readUID(pid int) (int, bool) {
 	return int(kp.Eproc.Pcred.P_ruid), true
 }
 
-// pSUGID is P_SUGID from <sys/proc.h>: the process has had set-id privileges
-// since its last exec. Not exposed by x/sys, so it is declared here.
-const pSUGID = 0x00000100
-
-// readEnviron returns pid's initial environment, or an error wrapping
-// ErrEnvUnreadable when the kernel will not serve it to us.
+// readEnviron returns whatever the kernel gives us for pid's environment. It
+// does NOT try to work out in advance whether we are allowed to have it.
 //
-// THE GATE BELOW IS LOAD-BEARING; do not remove it as redundant.
+// There WAS a permission gate here (uid match + P_SUGID), and deleting it is
+// the fix. It modelled XNU's rule — and a model of someone else's policy is
+// wrong the moment that policy has a clause you did not know about. It always
+// has one. XNU's sysctl_procargsx withholds the environment on at least two
+// INDEPENDENT grounds: a uid mismatch, and a cs_restricted (code-signing
+// restricted) target — which SIP makes ordinary on a real Mac. The gate modelled
+// the first and missed the second, so a same-uid cs_restricted process walked
+// straight through it, came back with an empty environment, and was read as a
+// definite "this variable is not set". The same fabricated negative, through the
+// door I had not modelled. Adding a cs_restricted clause would just be the same
+// mistake with one more clause; entitlements, hardened runtime and platform
+// binaries are all waiting behind it.
 //
-// darwin serves the ENV half of procargs2 only to a process's owner (or root),
-// and — this is the trap — it does not necessarily SAY it refused. The buffer
-// can come back carrying argv and no env at all, which is byte-for-byte
-// identical to a process started with an empty environment (`env -i cmd`). So
-// the bytes cannot tell us whether we were refused, and a parser looking only
-// at the bytes will hand back "no variables" with a straight face. A caller
-// then reads that as "AGENT_FACTORY_HOME is not set" — a definite claim built
-// on a read that never happened.
-//
-// (`ps` gets away with reading foreign argv because it is setgid procmod; we
-// are not, and must not assume its privileges.)
-//
-// So we do not ask the bytes. We decide from the kernel's OWN rule, up front:
-// unless we own the process (or are root), and unless the process is free of
-// set-id privileges, the environment is not ours to read and we say so. That
-// is correct whichever way darwin behaves — if it errors we agree with it, and
-// if it silently redacts we catch what the bytes would have hidden.
-//
-// Linux needs no such gate: /proc/<pid>/environ is 0400, so a refusal arrives
-// honestly as EACCES.
+// So: ask, then look at what came back. The kernel is the authority on its own
+// policy, and our job is not to predict it — only to notice when we did not get
+// an answer. Environ does that classification, in one place, for every ground at
+// once (see Environ).
 func readEnviron(pid int) ([]string, error) {
-	if err := envPermitted(pid); err != nil {
-		return nil, err
-	}
 	_, env, err := procArgs(pid)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrEnvUnreadable, err)
 	}
 	return env, nil
-}
-
-// envPermitted reports whether the kernel will serve pid's environment to us,
-// mirroring the rule XNU applies in sysctl_procargsx.
-func envPermitted(pid int) error {
-	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
-	if err != nil {
-		return fmt.Errorf("%w: cannot read the credentials of pid %d: %v", ErrEnvUnreadable, pid, err)
-	}
-	// A set-id process's environment is withheld even from its owner: it may
-	// hold secrets inherited across a privilege boundary.
-	if kp.Proc.P_flag&pSUGID != 0 {
-		return fmt.Errorf("%w: pid %d has set-id privileges, so darwin withholds its environment",
-			ErrEnvUnreadable, pid)
-	}
-	self := os.Getuid()
-	if self == 0 {
-		return nil // root may read any environment
-	}
-	if owner := int(kp.Eproc.Pcred.P_ruid); owner != self {
-		return fmt.Errorf("%w: pid %d is owned by uid %d, not this process's uid %d; darwin redacts a "+
-			"foreign environment WITHOUT reporting that it did", ErrEnvUnreadable, pid, owner, self)
-	}
-	return nil
 }
 
 // readArgv returns pid's argv with boundaries intact.
@@ -207,10 +170,13 @@ func readArgv(pid int) ([]string, error) {
 
 // procArgs reads and parses KERN_PROCARGS2 for pid.
 //
-// The kernel only serves this for a process running as our own uid (and
-// refuses it for others regardless of privilege under SIP), so an error here
-// is routine for foreign processes rather than a malfunction. It is still an
-// ERROR and not an empty result: callers decide what to do about not knowing.
+// The kernel withholds this from us for reasons of its own — a foreign uid and
+// a code-signing-restricted target are two, and the list is Apple's to extend —
+// so a failure here is routine rather than a malfunction. Deliberately NOT
+// stated as a rule: writing down when the kernel refuses is how the last bug
+// got in. What matters is that a refusal is an ERROR and never an empty result,
+// and that a refusal it declines to report at all is caught by Environ's
+// classification instead.
 func procArgs(pid int) (argv []string, env []string, err error) {
 	buf, err := unix.SysctlRaw("kern.procargs2", pid)
 	if err != nil {

@@ -333,7 +333,9 @@ func (s EnvStatus) String() string {
 // for ancestry markers, since a process cannot retroactively lose the marker it
 // inherited.
 func LookupEnv(pid int, key string) (string, EnvStatus) {
-	env, err := readEnviron(pid)
+	// Through Environ, so the "did we actually get an answer?" classification
+	// lives in exactly one place and this cannot drift from it.
+	env, err := Environ(pid)
 	if err != nil {
 		return "", EnvUnknown
 	}
@@ -347,10 +349,48 @@ func LookupEnv(pid int, key string) (string, EnvStatus) {
 }
 
 // Environ returns the process's initial environment as "KEY=VALUE" strings, or
-// an error wrapping ErrEnvUnreadable when it could not be read. An empty result
-// with a nil error is a process whose environment really is empty.
+// an error wrapping ErrEnvUnreadable when we did not get an answer.
+//
+// # Why an EMPTY environment is an error and not a result
+//
+// This is the one place that decides whether we were told anything, and it does
+// so by looking at what came back rather than by predicting what we are allowed
+// to read. That distinction is the whole design.
+//
+// A withheld environment and an empty one are BYTE-IDENTICAL. darwin's
+// sysctl_procargsx omits the env section from the KERN_PROCARGS2 buffer when it
+// declines, producing exactly what `env -i cmd` produces, and it does not say
+// which happened. So "zero variables" is not a fact about the process — it is
+// the absence of an answer, and it must not be handed to a caller as
+// "AGENT_FACTORY_HOME is not set". Downstream, that negative is the predicate
+// for deleting a directory (doctor's processReferencedHomes → os.RemoveAll).
+//
+// The obvious alternative — work out up front whether the kernel will serve us
+// — is what this replaced, and it was wrong. XNU withholds on at least TWO
+// independent grounds (uid mismatch AND cs_restricted, which SIP makes ordinary
+// on a real Mac), and a gate modelling only ownership let same-uid restricted
+// processes through to be misread. Predicting a policy you do not own means
+// reimplementing it, and a reimplementation is wrong as soon as the real policy
+// grows a clause — entitlements, hardened runtime, platform binaries are all
+// candidates. Classifying the ANSWER collapses every ground, present and
+// future, into this single branch, and it cannot rot when Apple adds one.
+//
+// The cost is precise and acceptable: a process genuinely started with an empty
+// environment (`env -i cmd`) reports unknown rather than absent. We say "I
+// cannot tell" about a process we truly cannot tell apart from a redacted one.
+// That is the honest answer, and the callers that could act on it all treat
+// unknown as a reason not to.
 func Environ(pid int) ([]string, error) {
-	return readEnviron(pid)
+	env, err := readEnviron(pid)
+	if err != nil {
+		return nil, err
+	}
+	if len(env) == 0 {
+		return nil, fmt.Errorf("%w: pid %d returned no environment variables at all, which is "+
+			"indistinguishable from an environment the kernel withheld — it does not report which",
+			ErrEnvUnreadable, pid)
+	}
+	return env, nil
 }
 
 // UID returns the uid owning pid. The second return is false when ownership

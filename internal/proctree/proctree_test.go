@@ -460,3 +460,80 @@ func TestLookupEnvOfOwnProcessIsAuthoritative(t *testing.T) {
 			"so an unset variable is a fact we may act on", st)
 	}
 }
+
+// TestEmptyEnvironIsUnknownNotEmpty is the second P1's regression, and it is
+// the whole structural fix in one assertion.
+//
+// A process started with `env -i` has NO environment variables. On darwin, a
+// process whose environment the kernel WITHHELD produces the identical buffer —
+// argv, no env section — and the kernel does not report which happened. So zero
+// variables cannot be handed back as a fact.
+//
+// This drives the real thing on any platform: `env -i` is a genuinely empty
+// environment, which is byte-for-byte what a redacted read returns. If this ever
+// reports EnvAbsent, then every ground darwin withholds on — uid mismatch,
+// cs_restricted (which SIP makes ORDINARY, and which the first fix's permission
+// gate did not model), entitlements, whatever Apple adds next — arrives at
+// callers as "this variable is definitely not set", and doctor deletes a home on
+// the strength of it.
+func TestEmptyEnvironIsUnknownNotEmpty(t *testing.T) {
+	// env -i: no variables at all, but a live process we own — so no permission
+	// rule of any kind is in play. The ONLY thing making this unknown is that
+	// the answer is indistinguishable from a withheld one.
+	cmd := exec.Command("env", "-i", "sleep", "300")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting env -i sleeper: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		// Wait for the exec: pre-exec the child still shows OUR environment.
+		if argv := Argv(cmd.Process.Pid); len(argv) > 0 && argv[0] == "sleep" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Skipf("the env -i child never exec'd into sleep; cannot pose the question here")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, st := LookupEnv(cmd.Process.Pid, "AGENT_FACTORY_HOME"); st != EnvUnknown {
+		t.Errorf("LookupEnv(env -i process) = %v, want unknown: a zero-variable environment is "+
+			"byte-identical to one the kernel withheld, so it is the ABSENCE OF AN ANSWER and must "+
+			"never be reported as a definite negative", st)
+	}
+	if env, err := Environ(cmd.Process.Pid); err == nil {
+		t.Errorf("Environ(env -i process) = %q, nil — want ErrEnvUnreadable", env)
+	} else if !errors.Is(err, ErrEnvUnreadable) {
+		t.Errorf("Environ(env -i process) error = %v, want it to wrap ErrEnvUnreadable", err)
+	}
+}
+
+// TestEnvironDoesNotPredictPermission locks the STRUCTURE, not a behaviour: the
+// classification must come from the answer, never from a model of the kernel's
+// policy.
+//
+// This exists because the first fix modelled XNU's rule (uid + P_SUGID) and was
+// wrong the moment a ground it did not know about — cs_restricted — walked
+// through it. Any reintroduced predictive gate would have to answer "am I
+// allowed?" BEFORE reading, and would therefore be wrong again the next time
+// Apple adds a clause. If you are here because this test failed: do not add the
+// missing clause. Delete the prediction.
+//
+// The observable proxy: a process we own, with a non-empty environment, must be
+// readable — and a process whose answer is empty must be unknown — with no
+// reference to WHY in either direction.
+func TestEnvironDoesNotPredictPermission(t *testing.T) {
+	// Ours, non-empty: an answer, so a definite result.
+	if _, err := Environ(os.Getpid()); err != nil {
+		t.Errorf("Environ(self) = %v, want our own non-empty environment to be readable", err)
+	}
+	// Nonexistent: no answer, so unknown — and NOT because we predicted a rule.
+	if _, st := LookupEnv(1<<30, "PATH"); st != EnvUnknown {
+		t.Errorf("LookupEnv(nonexistent pid) = %v, want unknown", st)
+	}
+}

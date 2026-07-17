@@ -86,9 +86,11 @@ func TestParseProcArgs2NoPadding(t *testing.T) {
 // That is CORRECT here and DANGEROUS one layer up. An env-less buffer is what
 // `env -i cmd` produces — and it is also what darwin produces when it REDACTS a
 // foreign process's environment, without saying so. The two are byte-for-byte
-// identical, so this parse cannot tell them apart and must not pretend to:
-// deciding whether we were allowed to read at all is readEnviron's job
-// (proctree_darwin.go's envPermitted), not the parser's.
+// identical, so this parse cannot tell them apart and must not pretend to.
+// Noticing that no answer came back is Environ's job — it classifies a
+// zero-variable result as unreadable, which covers every ground the kernel
+// might have withheld on at once, without this layer (or any layer) trying to
+// predict which.
 //
 // An earlier version of this test asserted "env must come back empty rather
 // than error" as if empty were proof of absence. It is not proof of anything.

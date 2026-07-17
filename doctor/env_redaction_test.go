@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -116,6 +117,55 @@ func TestUnreadableEnvDoesNotMakeAHomeLookUnused(t *testing.T) {
 			"and an unprovable 'unused' is not a licence to os.RemoveAll", home)
 	require.Contains(t, reason, "unreadable",
 		"the refusal must name WHY it could not decide, or the operator cannot act on it")
+	require.DirExists(t, home)
+}
+
+// TestSameUidEmptyEnvProcessDoesNotAuthoriseDeletion is the second P1's
+// destructive regression: a process we OWN whose environment reads back empty
+// must block the deletion, not license it.
+//
+// This is the cs_restricted shape. On a real Mac with SIP, XNU withholds the
+// environment of a code-signing-restricted process EVEN FROM ITS OWNER — so a
+// same-uid process comes back with no variables. The first fix's permission gate
+// modelled ownership only, waved that process through as "readable", and its
+// empty env was then read as "references no home" — authorising
+// staleTempHomeRemoveFix to delete a home it may well have been using.
+//
+// SIMULATED, honestly: CI cannot create a cs_restricted process (it needs a
+// signed binary with a restricted entitlement, and the runner has no signing
+// identity). `env -i` is used instead because it produces the SAME OBSERVABLE
+// the code consumes — a same-uid process whose environment reads back with zero
+// variables. That is the exact input cs_restricted delivers; only the kernel's
+// reason differs, and the fix deliberately does not look at the reason.
+func TestSameUidEmptyEnvProcessDoesNotAuthoriseDeletion(t *testing.T) {
+	cmd := exec.Command("env", "-i", "sleep", "300")
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	pid := cmd.Process.Pid
+	require.Eventually(t, func() bool {
+		argv := proctree.Argv(pid)
+		return len(argv) > 0 && argv[0] == "sleep"
+	}, 5*time.Second, 10*time.Millisecond, "the env -i child never exec'd")
+
+	// It is OURS — a permission model based on ownership says "readable".
+	uid, ok := proctree.UID(pid)
+	require.True(t, ok)
+	require.Equal(t, os.Getuid(), uid, "the point of this test is a SAME-UID process")
+
+	// And yet we have no idea what it references.
+	_, unreadable := processReferencedHomes(map[int]proctree.Process{pid: {PID: pid}})
+	require.NotZero(t, unreadable,
+		"a same-uid process whose environment reads back empty must count as UNREADABLE. An "+
+			"ownership-based permission gate calls it readable and its empty env then reads as "+
+			"'references no home' — which is what authorises os.RemoveAll")
+
+	home := filepath.Join(testguard.SocketTempDir(t), "af-home")
+	require.NoError(t, os.MkdirAll(home, 0o755))
+	require.NotEmpty(t, tempHomeInUseReason(home, map[string]bool{}, map[string]bool{}, unreadable),
+		"doctor must refuse to remove %s: a process it cannot read might be using it", home)
 	require.DirExists(t, home)
 }
 
