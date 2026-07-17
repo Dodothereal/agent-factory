@@ -54,7 +54,12 @@ func TestMain(m *testing.M) {
 // scan root, fast kill windows, and a snapshot containing only pids.
 func testOptions(t *testing.T, fix bool, pids ...int) Options {
 	t.Helper()
-	return testOptionsWithHome(t, t.TempDir(), fix, pids...)
+	// SocketTempDir rather than t.TempDir: doctor resolves the daemon socket
+	// paths under this home, and on macOS a t.TempDir() home lands ~107 bytes —
+	// past sun_path, so the #1940 guard rejects it and doctor reports a socket
+	// problem that has nothing to do with what these tests assert. A real home
+	// (~/.agent-factory) is ~50 bytes; this keeps the fixture representative.
+	return testOptionsWithHome(t, testguard.SocketTempDir(t), fix, pids...)
 }
 
 // testOptionsWithHome is testOptions with a caller-chosen home, for tests

@@ -38,3 +38,7 @@ func readArgv(int) ([]string, error) {
 func readCPUTime(int) (time.Duration, error) {
 	return 0, ErrUnsupportedPlatform
 }
+
+func readUID(int) (int, bool) {
+	return 0, false
+}

@@ -275,11 +275,34 @@ func CPUFraction(p Process) (frac float64, ageSeconds float64, err error) {
 	return cpu.Seconds() / age, age, nil
 }
 
+// Environ returns the process's initial environment as "KEY=VALUE" strings.
+//
+// It exists alongside EnvValue because some callers must distinguish "the
+// environment was readable and the variable is absent" from "the environment
+// was unreadable" — EnvValue folds both into false, and for `af reset` that
+// difference decides whether a daemon is left alone or stopped
+// (daemon/stopall.go's daemonHomeEnv). An error means unreadable; an empty
+// result with a nil error means a process with an empty environment.
+//
+// The environment reflects the process's *initial* state — exactly what we want
+// for ancestry markers, since a process cannot retroactively lose the marker it
+// inherited.
+func Environ(pid int) ([]string, error) {
+	return readEnviron(pid)
+}
+
+// UID returns the uid owning pid. The second return is false when ownership
+// cannot be determined (the process exited, or the platform will not say),
+// which callers MUST treat as "unknown" and never as "ours" — this gates
+// whether `af reset` may signal a process.
+func UID(pid int) (int, bool) {
+	return readUID(pid)
+}
+
 // EnvValue reads key from the process's initial environment. Returns
 // ("", false) when the variable is absent or the environment is unreadable
-// (different UID, kernel thread, or the process exited). The environment
-// reflects the process's *initial* state — exactly what we want for ancestry
-// markers, since a process cannot retroactively lose the marker it inherited.
+// (different UID, kernel thread, or the process exited). Callers that must tell
+// those apart want Environ.
 func EnvValue(pid int, key string) (string, bool) {
 	env, err := readEnviron(pid)
 	if err != nil {

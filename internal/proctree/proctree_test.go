@@ -289,3 +289,78 @@ func TestCmdline(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestUIDMatchesOurOwn proves this platform's ownership read actually works.
+//
+// It is deliberately an assertion and not a nicety: daemon/stopall.go compares
+// this against os.Getuid() to decide whether `af reset` may SIGTERM a process.
+// A backend that returned a wrong-but-plausible uid would make af either skip
+// its own stale daemons forever or, far worse, mistake someone else's daemon
+// for its own. On darwin the value comes from kinfo_proc's p_ruid, and this is
+// what proves that field is populated rather than trusting that it is.
+func TestUIDMatchesOurOwn(t *testing.T) {
+	uid, ok := UID(os.Getpid())
+	if !ok {
+		t.Fatalf("UID(self) reported unknown — af reset cannot verify ownership on this platform, " +
+			"so it will treat every daemon as unverifiable and stop none of them (#1939)")
+	}
+	if uid != os.Getuid() {
+		t.Errorf("UID(self) = %d, want %d — a wrong uid makes `af reset` misclassify daemon ownership", uid, os.Getuid())
+	}
+}
+
+// TestUIDOfDeadProcessIsUnknown pins the failure value. "Unknown" must not be
+// answerable as uid 0, or a dead pid would read as root-owned.
+func TestUIDOfDeadProcessIsUnknown(t *testing.T) {
+	// A pid that cannot exist: the kernel caps pids well below this.
+	if uid, ok := UID(1 << 30); ok {
+		t.Errorf("UID(nonexistent pid) = (%d, true), want unknown", uid)
+	}
+}
+
+// TestEnvironDistinguishesAbsentFromUnreadable locks the distinction
+// daemon/stopall.go's daemonHomeEnv depends on: a readable environment that
+// simply lacks the key is NOT the same fact as an unreadable one. Conflating
+// them makes `af reset` either skip the stale daemon it exists to kill, or
+// guess at a home it cannot see.
+func TestEnvironDistinguishesAbsentFromUnreadable(t *testing.T) {
+	cmd := exec.Command("sleep", "300")
+	cmd.Env = append(os.Environ(), "AF_TEST_MARKER=hello")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting sleeper: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+
+	// Readable: nil error, and the marker is present.
+	deadline := time.Now().Add(5 * time.Second)
+	var env []string
+	for {
+		var err error
+		env, err = Environ(cmd.Process.Pid)
+		if err == nil && len(env) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Environ(child) never became readable: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	found := false
+	for _, kv := range env {
+		if kv == "AF_TEST_MARKER=hello" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Environ(child) did not contain the marker we set; got %d vars", len(env))
+	}
+
+	// Unreadable: an error, NOT an empty-but-successful result.
+	if env, err := Environ(1 << 30); err == nil {
+		t.Errorf("Environ(nonexistent pid) = (%v, nil), want an error — an unreadable environment "+
+			"must never look like an empty one", env)
+	}
+}

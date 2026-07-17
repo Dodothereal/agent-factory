@@ -112,6 +112,22 @@ func sessionID(pid int) int {
 	return sid
 }
 
+// readUID returns the real uid owning pid, from kinfo_proc's process
+// credentials.
+//
+// p_ruid (the REAL uid) rather than e_ucred's effective uid, to match what
+// Linux's /proc/<pid> ownership reports for the processes af inspects, and to
+// match os.Getuid() — which is what the caller compares against. Nothing af
+// inspects is setuid, so the two coincide in practice; picking the one the
+// comparison is written against keeps it correct if that ever stops being true.
+func readUID(pid int) (int, bool) {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return 0, false
+	}
+	return int(kp.Eproc.Pcred.P_ruid), true
+}
+
 // readEnviron returns pid's initial environment.
 func readEnviron(pid int) ([]string, error) {
 	_, env, err := procArgs(pid)

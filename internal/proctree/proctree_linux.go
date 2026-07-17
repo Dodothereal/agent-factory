@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -148,6 +149,21 @@ func readCPUTime(pid int) (time.Duration, error) {
 		return 0, fmt.Errorf("bad stime for pid %d: %w", pid, err)
 	}
 	return time.Duration(float64(utime+stime) / clkTck * float64(time.Second)), nil
+}
+
+// readUID returns the uid owning pid, from the ownership of its /proc
+// directory. That directory is owned by the process's effective uid, which for
+// every process af inspects (nothing here is setuid) is also its real uid.
+func readUID(pid int) (int, bool) {
+	fi, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	if err != nil {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return int(st.Uid), true
 }
 
 // readEnviron reads /proc/<pid>/environ and splits it on its NUL separators.
