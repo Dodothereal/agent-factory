@@ -38,26 +38,12 @@ func TabLabels(instance *session.Instance) []string {
 	return append([]string(nil), placeholderTabLabels...)
 }
 
+// labelForTab delegates to session.TabLabel, which is the single definition of
+// what a user SEES for a tab (#1984). It moved beside the Tab type because the
+// surfaces that ACCEPT a tab name must honour the same rule — a label on screen
+// is an identifier someone will type — and a second copy here would let the two
+// drift apart again, which is the bug that made `--name Terminal` report a
+// visible tab as nonexistent.
 func labelForTab(tab *session.Tab) string {
-	switch tab.Kind {
-	case session.TabKindAgent:
-		return "Agent"
-	case session.TabKindShell:
-		return "Terminal"
-	case session.TabKindWeb:
-		if tab.Name != "" {
-			return tab.Name
-		}
-		return "Web"
-	case session.TabKindVSCode:
-		if tab.Name != "" {
-			return tab.Name
-		}
-		return "VS Code"
-	default:
-		if tab.Name != "" {
-			return tab.Name
-		}
-		return "Tab"
-	}
+	return session.TabLabel(tab)
 }

@@ -260,15 +260,35 @@ func (m *Manager) CloseTab(req CloseTabRequest) (string, error) {
 	name := req.TabName
 	if name != "" {
 		idx = -1
+		// Match the canonical Name first, then the label the UI DISPLAYS
+		// (session.TabMatches, #1984). The TUI shows "Terminal" for a tab named
+		// "shell", so a user reading the bar and typing what they saw was told
+		// the tab did not exist while it sat on screen. Accepting the label is
+		// additive: every script passing "shell" keeps working, nothing is
+		// renamed, and no display changes.
 		for i, tab := range tabs {
-			if tab.Name == name {
+			if session.TabMatches(tab, name) {
 				idx = i
 				break
 			}
 		}
 		if idx < 0 {
-			return "", fmt.Errorf("session %q has no tab named %q", title, name)
+			// Name the tabs that DO exist, with their labels where the two
+			// differ. The old error asserted an absence and left the user to
+			// guess the mapping; listing the valid options turns a dead end
+			// into a fix, and still fires correctly for a real typo.
+			ids := make([]string, 0, len(tabs))
+			for _, tab := range tabs {
+				ids = append(ids, session.TabIdentifiers(tab))
+			}
+			return "", fmt.Errorf("session %q has no tab named %q; its tabs are: %s",
+				title, name, strings.Join(ids, ", "))
 		}
+		// Canonicalise: the label is an INPUT spelling only. Without this the
+		// alias leaks out as the return value, so `tab-delete --name Terminal`
+		// answers {"name":"Terminal"} — a string that is not any tab's identity,
+		// and a lie to any script that captures it.
+		name = tabs[idx].Name
 	} else {
 		if idx < 0 || idx >= len(tabs) {
 			return "", fmt.Errorf("session %q has no tab at index %d", title, idx)
