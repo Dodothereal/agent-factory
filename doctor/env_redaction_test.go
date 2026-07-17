@@ -3,6 +3,7 @@ package doctor
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
@@ -29,23 +30,51 @@ import (
 // made an in-use home look unreferenced, so `af doctor --fix` would delete a
 // home a live process was using.
 //
-// The redaction is SIMULATED here: it cannot be provoked on the Linux runner
-// (Linux answers EACCES honestly), and provoking it on darwin would need a
-// second uid or a set-id binary, neither of which a test may conjure. What is
-// simulated is only the SHAPE of the kernel's answer — a process whose
-// environment cannot be read — which is the input the code under test actually
-// receives. proctree's own TestLookupEnvOfForeignProcessIsUnknown exercises the
-// real thing against a real foreign process on both platforms.
+// What is real here and what is simulated, precisely:
+//
+//   - REAL: the refusal itself. unreadableEnvPID finds a process owned by
+//     another user, and the kernel genuinely refuses us — EACCES on Linux,
+//     silent redaction on darwin. Both must arrive as EnvUnknown.
+//   - SIMULATED: an OWN-uid process with a redacted environment, which cannot
+//     be conjured honestly (Linux always lets us read our own; darwin would
+//     need a set-id binary). So the deletion gate is driven by passing the
+//     unreadable COUNT to tempHomeInUseReason directly — the input the decision
+//     actually consumes.
+//   - SKIPPED, honestly: an environment with no foreign process at all (our
+//     test container runs everything as one uid) has no refusal to observe, and
+//     these say so rather than inventing one.
 
-// unreadableEnvPID returns a pid whose environment this test cannot read. pid 1
-// (init/launchd) is owned by root on every platform we ship, so a non-root test
-// process is refused — EACCES on Linux, redaction on darwin.
+// unreadableEnvPID returns a pid whose environment this test cannot read.
+//
+// It SEARCHES for a process owned by another user rather than assuming pid 1 is
+// root's. That assumption is true on a normal machine and false in our own test
+// container, where pid 1 is the entrypoint running as the same unprivileged
+// user as the tests — so the "refusal" never happened and the test failed for a
+// reason unrelated to its subject. (This PR's own bug class, aimed at its own
+// tests: an environment assumption that holds only where it was written.)
+//
+// Skips honestly when the environment has no foreign process to refuse us.
 func unreadableEnvPID(t *testing.T) int {
 	t.Helper()
-	if os.Getuid() == 0 {
+	self := os.Getuid()
+	if self == 0 {
 		t.Skip("running as root: root can read every environment, so no read can be refused here")
 	}
-	return 1
+	snap, err := proctree.Snapshot()
+	require.NoError(t, err)
+	pids := make([]int, 0, len(snap))
+	for pid := range snap {
+		pids = append(pids, pid)
+	}
+	sort.Ints(pids) // deterministic pick across runs
+	for _, pid := range pids {
+		if uid, ok := proctree.UID(pid); ok && uid != self {
+			return pid
+		}
+	}
+	t.Skip("no process owned by another user is visible here (a container running everything as one " +
+		"uid), so no environment read can be refused")
+	return 0
 }
 
 // TestRedactedEnvIsUnknownNotAbsent is the primitive-level regression: a
@@ -126,7 +155,7 @@ func TestProvablyUnusedHomeIsStillRemovable(t *testing.T) {
 // A home under this user's 0700 temp dir cannot be in use by another user's
 // process, so their unreadability tells us nothing we needed.
 func TestForeignProcessesDoNotBlockCleanup(t *testing.T) {
-	pid := unreadableEnvPID(t) // pid 1, root-owned
+	pid := unreadableEnvPID(t) // a process owned by another user
 
 	_, unreadable := processReferencedHomes(map[int]proctree.Process{pid: {PID: pid}})
 	if uid, ok := proctree.UID(pid); ok && uid != os.Getuid() {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"syscall"
 	"testing"
@@ -368,42 +369,73 @@ func TestEnvironDistinguishesAbsentFromUnreadable(t *testing.T) {
 	}
 }
 
+// foreignPID returns the pid of a process owned by a DIFFERENT user, or skips.
+//
+// It SEARCHES for one rather than assuming pid 1 will do. An earlier version
+// hardcoded pid 1 on the reasoning that init/launchd is always root's — true on
+// a normal machine, false in our own test container, where pid 1 is the
+// entrypoint running as the same unprivileged user as the tests. The assertion
+// then failed for a reason that had nothing to do with what it tests.
+//
+// Which is this PR's own bug class aimed at its own tests: an environment
+// assumption that holds where it was written and nowhere else. So: find a real
+// foreign process, and if the environment genuinely has none (a container with
+// a single uid), say so and skip instead of inventing a conclusion.
+func foreignPID(t *testing.T) int {
+	t.Helper()
+	self := os.Getuid()
+	if self == 0 {
+		t.Skip("running as root: root can read every environment, so there is no refusal to observe")
+	}
+	snap, err := Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	pids := make([]int, 0, len(snap))
+	for pid := range snap {
+		pids = append(pids, pid)
+	}
+	sort.Ints(pids) // deterministic pick across runs
+	for _, pid := range pids {
+		if uid, ok := UID(pid); ok && uid != self {
+			return pid
+		}
+	}
+	t.Skip("no process owned by another user is visible here (a container running everything as one " +
+		"uid), so the kernel has no reason to refuse us and the refusal cannot be observed")
+	return 0
+}
+
 // TestLookupEnvOfForeignProcessIsUnknown exercises the REAL refusal against a
 // real foreign process, on both platforms — no simulation.
 //
-// pid 1 (init/launchd) is root-owned everywhere we ship, so a non-root test may
-// not read its environment. The two platforms refuse differently and that is
-// exactly the point: Linux answers EACCES, while darwin hands back a buffer
-// with argv and NO env — indistinguishable from `env -i`. Both must arrive here
-// as EnvUnknown.
+// The two platforms refuse differently and that is exactly the point: Linux
+// answers EACCES, while darwin hands back a buffer with argv and NO env —
+// indistinguishable from `env -i`. Both must arrive here as EnvUnknown.
 //
 // If this ever returns EnvAbsent, af is asserting "this variable is not set"
 // about a process it was not allowed to read, and the callers that delete
 // directories and signal processes are acting on it.
 func TestLookupEnvOfForeignProcessIsUnknown(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("running as root: every environment is readable, so no refusal can be observed")
-	}
+	pid := foreignPID(t)
 	// PATH is set for essentially every process, so EnvAbsent here could only
 	// mean we mistook a refusal for a fact.
-	if _, st := LookupEnv(1, "PATH"); st != EnvUnknown {
-		t.Errorf("LookupEnv(pid 1, PATH) = %v, want unknown: pid 1 is root-owned and its environment "+
-			"is not ours to read, so any definite answer is fabricated", st)
+	if _, st := LookupEnv(pid, "PATH"); st != EnvUnknown {
+		t.Errorf("LookupEnv(pid %d, PATH) = %v, want unknown: that process belongs to another user and "+
+			"its environment is not ours to read, so any definite answer is fabricated", pid, st)
 	}
 }
 
 // TestEnvironOfForeignProcessErrors is the same fact through Environ, and it
 // must wrap ErrEnvUnreadable so callers can tell "denied" from "empty".
 func TestEnvironOfForeignProcessErrors(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("running as root: every environment is readable")
-	}
-	env, err := Environ(1)
+	pid := foreignPID(t)
+	env, err := Environ(pid)
 	if err == nil {
-		t.Fatalf("Environ(pid 1) = %q, nil — want an error; a refused read must not look like a result", env)
+		t.Fatalf("Environ(pid %d) = %q, nil — want an error; a refused read must not look like a result", pid, env)
 	}
 	if !errors.Is(err, ErrEnvUnreadable) {
-		t.Errorf("Environ(pid 1) error = %v, want it to wrap ErrEnvUnreadable so callers can classify it", err)
+		t.Errorf("Environ(pid %d) error = %v, want it to wrap ErrEnvUnreadable so callers can classify it", pid, err)
 	}
 }
 
